@@ -1,0 +1,541 @@
+const std = @import("std");
+const assert = std.debug.assert;
+const Allocator = std.mem.Allocator;
+
+pub const max_rank = 8;
+
+pub const ShapeError = error{ RankTooLarge, Overflow };
+
+fn checkedSize(shape: []const usize) ShapeError!usize {
+    if (shape.len > max_rank) return error.RankTooLarge;
+    var n: usize = 1;
+    for (shape) |d| n = try std.math.mul(usize, n, d);
+    return n;
+}
+
+fn contiguousStrides(shape: []const usize) ShapeError![max_rank]usize {
+    if (shape.len > max_rank) return error.RankTooLarge;
+    var strides: [max_rank]usize = @splat(0);
+    var s: usize = 1;
+    var k = shape.len;
+    while (k > 0) {
+        k -= 1;
+        strides[k] = s;
+        s = try std.math.mul(usize, s, shape[k]);
+    }
+    return strides;
+}
+
+fn padShape(shape: []const usize) [max_rank]usize {
+    var out: [max_rank]usize = @splat(0);
+    @memcpy(out[0..shape.len], shape);
+    return out;
+}
+
+pub const Tensor = struct {
+    data: []align(64) f64,
+    rank: u8,
+    shape: [max_rank]usize,
+
+    pub fn init(allocator: Allocator, shape: []const usize) (ShapeError || Allocator.Error)!Tensor {
+        const n = try checkedSize(shape);
+        _ = try contiguousStrides(shape);
+        const data = try allocator.alignedAlloc(f64, .fromByteUnits(64), n);
+        return .{ .data = data, .rank = @intCast(shape.len), .shape = padShape(shape) };
+    }
+
+    pub fn full(allocator: Allocator, shape: []const usize, value: f64) (ShapeError || Allocator.Error)!Tensor {
+        const t = try init(allocator, shape);
+        @memset(t.data, value);
+        return t;
+    }
+
+    pub fn zeros(allocator: Allocator, shape: []const usize) (ShapeError || Allocator.Error)!Tensor {
+        return full(allocator, shape, 0);
+    }
+
+    pub fn fromSlice(allocator: Allocator, shape: []const usize, values: []const f64) (ShapeError || Allocator.Error || error{ShapeMismatch})!Tensor {
+        if (try checkedSize(shape) != values.len) return error.ShapeMismatch;
+        const t = try init(allocator, shape);
+        @memcpy(t.data, values);
+        return t;
+    }
+
+    pub fn deinit(self: *Tensor, allocator: Allocator) void {
+        allocator.free(self.data);
+        self.* = undefined;
+    }
+
+    pub fn view(self: *const Tensor) View {
+        return .{
+            .data = self.data,
+            .offset = 0,
+            .rank = self.rank,
+            .shape = self.shape,
+            .strides = contiguousStrides(self.shape[0..self.rank]) catch unreachable,
+        };
+    }
+};
+
+pub const View = struct {
+    data: []f64,
+    offset: usize,
+    rank: u8,
+    shape: [max_rank]usize,
+    strides: [max_rank]usize,
+
+    pub fn fromSlice(data: []f64, shape: []const usize) (ShapeError || error{ShapeMismatch})!View {
+        if (try checkedSize(shape) != data.len) return error.ShapeMismatch;
+        return .{
+            .data = data,
+            .offset = 0,
+            .rank = @intCast(shape.len),
+            .shape = padShape(shape),
+            .strides = try contiguousStrides(shape),
+        };
+    }
+
+    pub fn dims(self: *const View) []const usize {
+        return self.shape[0..self.rank];
+    }
+
+    pub fn steps(self: *const View) []const usize {
+        return self.strides[0..self.rank];
+    }
+
+    pub fn size(self: View) usize {
+        var n: usize = 1;
+        for (self.shape[0..self.rank]) |d| n *= d;
+        return n;
+    }
+
+    pub fn isContiguous(self: View) bool {
+        if (self.size() == 0) return true;
+        var expected: usize = 1;
+        var k: usize = self.rank;
+        while (k > 0) {
+            k -= 1;
+            if (self.shape[k] == 1) continue;
+            if (self.strides[k] != expected) return false;
+            expected *= self.shape[k];
+        }
+        return true;
+    }
+
+    pub fn isWritable(self: View) bool {
+        if (self.size() == 0) return true;
+        for (self.shape[0..self.rank], self.strides[0..self.rank]) |d, s| {
+            if (s == 0 and d > 1) return false;
+        }
+        return true;
+    }
+
+    fn offsetOf(self: View, idx: []const usize) usize {
+        assert(idx.len == self.rank);
+        var off = self.offset;
+        for (idx, self.shape[0..self.rank], self.strides[0..self.rank]) |i, d, s| {
+            assert(i < d);
+            off += i * s;
+        }
+        return off;
+    }
+
+    pub fn at(self: View, idx: []const usize) f64 {
+        return self.data[self.offsetOf(idx)];
+    }
+
+    pub fn set(self: View, idx: []const usize, value: f64) void {
+        assert(self.isWritable());
+        self.data[self.offsetOf(idx)] = value;
+    }
+
+    pub fn slice(self: View, axis: usize, start: usize, end: usize, step: usize) error{ InvalidAxis, InvalidSlice }!View {
+        if (axis >= self.rank) return error.InvalidAxis;
+        if (step == 0 or start > end or end > self.shape[axis]) return error.InvalidSlice;
+        const span = end - start;
+        const len = span / step + @intFromBool(span % step != 0);
+        var out = self;
+        if (len > 0) out.offset += start * self.strides[axis];
+        if (len > 1) out.strides[axis] *= step;
+        out.shape[axis] = len;
+        return out;
+    }
+
+    pub fn select(self: View, axis: usize, index: usize) error{InvalidAxis}!View {
+        if (axis >= self.rank) return error.InvalidAxis;
+        assert(index < self.shape[axis]);
+        var out = self;
+        out.offset += index * self.strides[axis];
+        std.mem.copyForwards(usize, out.shape[axis .. self.rank - 1], self.shape[axis + 1 .. self.rank]);
+        std.mem.copyForwards(usize, out.strides[axis .. self.rank - 1], self.strides[axis + 1 .. self.rank]);
+        out.rank -= 1;
+        out.shape[out.rank] = 0;
+        out.strides[out.rank] = 0;
+        return out;
+    }
+
+    pub fn permute(self: View, axes: []const usize) error{InvalidAxis}!View {
+        if (axes.len != self.rank) return error.InvalidAxis;
+        var seen: [max_rank]bool = @splat(false);
+        var out = self;
+        for (axes, 0..) |a, k| {
+            if (a >= self.rank or seen[a]) return error.InvalidAxis;
+            seen[a] = true;
+            out.shape[k] = self.shape[a];
+            out.strides[k] = self.strides[a];
+        }
+        return out;
+    }
+
+    pub fn transpose(self: View) error{InvalidAxis}!View {
+        if (self.rank < 2) return error.InvalidAxis;
+        var out = self;
+        std.mem.swap(usize, &out.shape[self.rank - 2], &out.shape[self.rank - 1]);
+        std.mem.swap(usize, &out.strides[self.rank - 2], &out.strides[self.rank - 1]);
+        return out;
+    }
+
+    pub fn reshape(self: View, shape: []const usize) (ShapeError || error{ ShapeMismatch, NotContiguous })!View {
+        if (try checkedSize(shape) != self.size()) return error.ShapeMismatch;
+        if (!self.isContiguous()) return error.NotContiguous;
+        var out = self;
+        out.rank = @intCast(shape.len);
+        out.shape = padShape(shape);
+        out.strides = try contiguousStrides(shape);
+        return out;
+    }
+
+    pub fn broadcastTo(self: View, shape: []const usize) (ShapeError || error{ShapeMismatch})!View {
+        _ = try checkedSize(shape);
+        if (shape.len < self.rank) return error.ShapeMismatch;
+        const lead = shape.len - self.rank;
+        var out = self;
+        out.rank = @intCast(shape.len);
+        out.shape = padShape(shape);
+        out.strides = @splat(0);
+        for (self.shape[0..self.rank], self.strides[0..self.rank], 0..) |d, s, k| {
+            const target = shape[lead + k];
+            if (d == target) {
+                out.strides[lead + k] = s;
+            } else if (d != 1) {
+                return error.ShapeMismatch;
+            }
+        }
+        return out;
+    }
+
+    fn addressSpan(self: View) ?[2]usize {
+        if (self.size() == 0) return null;
+        var last = self.offset;
+        for (self.shape[0..self.rank], self.strides[0..self.rank]) |d, s| last += (d - 1) * s;
+        const base = @intFromPtr(self.data.ptr);
+        return .{ base + self.offset * @sizeOf(f64), base + last * @sizeOf(f64) };
+    }
+
+    fn sameLayout(a: View, b: View) bool {
+        return a.data.ptr == b.data.ptr and a.offset == b.offset and a.rank == b.rank and
+            std.mem.eql(usize, a.dims(), b.dims()) and std.mem.eql(usize, a.steps(), b.steps());
+    }
+
+    pub fn overlaps(a: View, b: View) bool {
+        const sa = a.addressSpan() orelse return false;
+        const sb = b.addressSpan() orelse return false;
+        return sa[0] <= sb[1] and sb[0] <= sa[1];
+    }
+
+    pub fn copyTo(self: View, dst: View) error{ShapeMismatch}!void {
+        if (!std.mem.eql(usize, self.dims(), dst.dims())) return error.ShapeMismatch;
+        assert(dst.isWritable());
+        if (sameLayout(self, dst)) return;
+        assert(!overlaps(self, dst));
+        var it = StridedIter(2).init(.{ self, dst });
+        while (it.next()) |off| dst.data[off[1]] = self.data[off[0]];
+    }
+
+    pub fn clone(self: View, allocator: Allocator) (ShapeError || Allocator.Error)!Tensor {
+        const t = try Tensor.init(allocator, self.dims());
+        self.copyTo(t.view()) catch unreachable;
+        return t;
+    }
+};
+
+pub fn StridedIter(comptime n: usize) type {
+    return struct {
+        const Self = @This();
+
+        rank: u8,
+        shape: [max_rank]usize,
+        strides: [n][max_rank]usize,
+        idx: [max_rank]usize,
+        offsets: [n]usize,
+        remaining: usize,
+
+        pub fn init(views: [n]View) Self {
+            var self: Self = .{
+                .rank = views[0].rank,
+                .shape = views[0].shape,
+                .strides = undefined,
+                .idx = @splat(0),
+                .offsets = undefined,
+                .remaining = views[0].size(),
+            };
+            for (views, 0..) |v, j| {
+                assert(std.mem.eql(usize, v.dims(), views[0].dims()));
+                self.strides[j] = v.strides;
+                self.offsets[j] = v.offset;
+            }
+            return self;
+        }
+
+        pub fn next(self: *Self) ?[n]usize {
+            if (self.remaining == 0) return null;
+            self.remaining -= 1;
+            const current = self.offsets;
+            var k: usize = self.rank;
+            while (k > 0) {
+                k -= 1;
+                self.idx[k] += 1;
+                for (&self.offsets, self.strides) |*o, s| o.* += s[k];
+                if (self.idx[k] < self.shape[k]) break;
+                for (&self.offsets, self.strides) |*o, s| o.* -= s[k] * self.shape[k];
+                self.idx[k] = 0;
+            }
+            return current;
+        }
+    };
+}
+
+const testing = std.testing;
+
+fn iota(allocator: Allocator, shape: []const usize) !Tensor {
+    const t = try Tensor.init(allocator, shape);
+    for (t.data, 0..) |*x, i| x.* = @floatFromInt(i);
+    return t;
+}
+
+fn expectViewEquals(expected: []const f64, v: View) !void {
+    var it = StridedIter(1).init(.{v});
+    var i: usize = 0;
+    while (it.next()) |off| : (i += 1) try testing.expectEqual(expected[i], v.data[off[0]]);
+    try testing.expectEqual(expected.len, i);
+}
+
+test "contiguous strides and offsets for [2,3,4]" {
+    var t = try iota(testing.allocator, &.{ 2, 3, 4 });
+    defer t.deinit(testing.allocator);
+
+    const v = t.view();
+
+    try testing.expectEqualSlices(usize, &.{ 12, 4, 1 }, v.steps());
+    try testing.expectEqual(24, v.size());
+    for (0..2) |i| {
+        for (0..3) |j| {
+            for (0..4) |k| {
+                try testing.expectEqual(@as(f64, @floatFromInt(12 * i + 4 * j + k)), v.at(&.{ i, j, k }));
+            }
+        }
+    }
+}
+
+test "shape overflow and rank limit are rejected" {
+    const big: usize = 1 << 40;
+
+    try testing.expectError(error.Overflow, Tensor.init(testing.allocator, &.{ big, big }));
+    try testing.expectError(error.Overflow, Tensor.init(testing.allocator, &.{ 0, big, big }));
+    try testing.expectError(error.RankTooLarge, Tensor.init(testing.allocator, &.{ 1, 1, 1, 1, 1, 1, 1, 1, 1 }));
+}
+
+test "set then at round-trips" {
+    var t = try Tensor.zeros(testing.allocator, &.{ 3, 4 });
+    defer t.deinit(testing.allocator);
+    const v = t.view();
+
+    v.set(&.{ 2, 1 }, 7.5);
+
+    try testing.expectEqual(7.5, v.at(&.{ 2, 1 }));
+    try testing.expectEqual(7.5, t.data[9]);
+}
+
+test "transpose twice is identity and transposed reads swap indices" {
+    var t = try iota(testing.allocator, &.{ 2, 3 });
+    defer t.deinit(testing.allocator);
+    const v = t.view();
+
+    const vt = try v.transpose();
+    const vtt = try vt.transpose();
+
+    try testing.expectEqualSlices(usize, &.{ 3, 2 }, vt.dims());
+    try testing.expect(!vt.isContiguous());
+    try expectViewEquals(&.{ 0, 3, 1, 4, 2, 5 }, vt);
+    try testing.expect(View.sameLayout(v, vtt));
+    try testing.expectError(error.InvalidAxis, (try v.select(0, 0)).transpose());
+}
+
+test "permute followed by its inverse is identity" {
+    var t = try iota(testing.allocator, &.{ 2, 3, 4 });
+    defer t.deinit(testing.allocator);
+    const v = t.view();
+
+    const p = try v.permute(&.{ 2, 0, 1 });
+    const back = try p.permute(&.{ 1, 2, 0 });
+
+    try testing.expectEqualSlices(usize, &.{ 4, 2, 3 }, p.dims());
+    try testing.expectEqual(v.at(&.{ 1, 2, 3 }), p.at(&.{ 3, 1, 2 }));
+    try testing.expect(View.sameLayout(v, back));
+    try testing.expectError(error.InvalidAxis, v.permute(&.{ 0, 0, 1 }));
+    try testing.expectError(error.InvalidAxis, v.permute(&.{ 0, 1 }));
+    try testing.expectError(error.InvalidAxis, v.permute(&.{ 0, 1, 3 }));
+}
+
+test "slice with step, slice of transpose, and select" {
+    var t = try iota(testing.allocator, &.{ 4, 5 });
+    defer t.deinit(testing.allocator);
+    const v = t.view();
+
+    const cols = try v.slice(1, 1, 5, 2);
+    const rows_of_t = try (try v.transpose()).slice(1, 0, 4, 3);
+    const row = try v.select(0, 2);
+    const col = try v.select(1, 4);
+
+    try testing.expectEqualSlices(usize, &.{ 4, 2 }, cols.dims());
+    try expectViewEquals(&.{ 1, 3, 6, 8, 11, 13, 16, 18 }, cols);
+    try testing.expectEqualSlices(usize, &.{ 5, 2 }, rows_of_t.dims());
+    try expectViewEquals(&.{ 0, 15, 1, 16, 2, 17, 3, 18, 4, 19 }, rows_of_t);
+    try expectViewEquals(&.{ 10, 11, 12, 13, 14 }, row);
+    try expectViewEquals(&.{ 4, 9, 14, 19 }, col);
+    try testing.expectEqual(0, (try v.slice(0, 2, 2, 1)).size());
+    try testing.expectError(error.InvalidSlice, v.slice(0, 3, 2, 1));
+    try testing.expectError(error.InvalidSlice, v.slice(0, 0, 5, 1));
+    try testing.expectError(error.InvalidSlice, v.slice(0, 0, 4, 0));
+    try testing.expectError(error.InvalidAxis, v.slice(2, 0, 1, 1));
+}
+
+test "slice writes alias the parent buffer" {
+    var t = try Tensor.zeros(testing.allocator, &.{ 3, 3 });
+    defer t.deinit(testing.allocator);
+
+    const diag_block = try (try t.view().slice(0, 1, 3, 1)).slice(1, 1, 3, 1);
+    diag_block.set(&.{ 1, 1 }, 9);
+
+    try testing.expectEqual(9, t.data[8]);
+}
+
+test "reshape requires contiguity; clone then reshape works" {
+    var t = try iota(testing.allocator, &.{ 2, 3 });
+    defer t.deinit(testing.allocator);
+    const vt = try t.view().transpose();
+
+    const r = try t.view().reshape(&.{ 3, 2 });
+    const failed = vt.reshape(&.{6});
+    var c = try vt.clone(testing.allocator);
+    defer c.deinit(testing.allocator);
+    const flat = try c.view().reshape(&.{6});
+
+    try testing.expectEqual(t.data[5], r.at(&.{ 2, 1 }));
+    try testing.expectError(error.NotContiguous, failed);
+    try testing.expectEqualSlices(f64, &.{ 0, 3, 1, 4, 2, 5 }, c.data);
+    try expectViewEquals(&.{ 0, 3, 1, 4, 2, 5 }, flat);
+    try testing.expectError(error.ShapeMismatch, t.view().reshape(&.{4}));
+}
+
+test "broadcastTo uses zero strides and is not writable" {
+    var t = try iota(testing.allocator, &.{ 3, 1 });
+    defer t.deinit(testing.allocator);
+
+    const b = try t.view().broadcastTo(&.{ 2, 3, 4 });
+
+    try testing.expectEqualSlices(usize, &.{ 0, 1, 0 }, b.steps());
+    try testing.expect(!b.isWritable());
+    try testing.expectEqual(2, b.at(&.{ 1, 2, 3 }));
+    try testing.expectError(error.ShapeMismatch, t.view().broadcastTo(&.{ 2, 4 }));
+    try testing.expectError(error.ShapeMismatch, t.view().broadcastTo(&.{3}));
+}
+
+test "copyTo between contiguous and non-contiguous views" {
+    var src = try iota(testing.allocator, &.{ 2, 3 });
+    defer src.deinit(testing.allocator);
+    var dst = try Tensor.zeros(testing.allocator, &.{ 3, 2 });
+    defer dst.deinit(testing.allocator);
+    var back = try Tensor.zeros(testing.allocator, &.{ 2, 3 });
+    defer back.deinit(testing.allocator);
+
+    try (try src.view().transpose()).copyTo(dst.view());
+    try dst.view().copyTo(try back.view().transpose());
+
+    try testing.expectEqualSlices(f64, &.{ 0, 3, 1, 4, 2, 5 }, dst.data);
+    try testing.expectEqualSlices(f64, src.data, back.data);
+    try testing.expectError(error.ShapeMismatch, src.view().copyTo(dst.view()));
+}
+
+test "View.fromSlice wraps caller memory without owning it" {
+    var buf = [_]f64{ 1, 2, 3, 4, 5, 6 };
+
+    const v = try View.fromSlice(&buf, &.{ 2, 3 });
+    v.set(&.{ 1, 0 }, 40);
+
+    try testing.expectEqual(40, buf[3]);
+    try testing.expectEqual(6, v.at(&.{ 1, 2 }));
+    try testing.expectError(error.ShapeMismatch, View.fromSlice(&buf, &.{ 2, 2 }));
+}
+
+test "rank-0 and zero-size tensors" {
+    var scalar = try Tensor.full(testing.allocator, &.{}, 3.5);
+    defer scalar.deinit(testing.allocator);
+    var empty = try Tensor.zeros(testing.allocator, &.{ 3, 0, 2 });
+    defer empty.deinit(testing.allocator);
+    var empty_dst = try Tensor.zeros(testing.allocator, &.{ 3, 0, 2 });
+    defer empty_dst.deinit(testing.allocator);
+
+    const s = scalar.view();
+    const e = empty.view();
+
+    try testing.expectEqual(1, s.size());
+    try testing.expectEqual(3.5, s.at(&.{}));
+    try testing.expect(s.isContiguous());
+    try testing.expectEqual(0, e.size());
+    try testing.expect(e.isContiguous());
+    try e.copyTo(empty_dst.view());
+    try testing.expectEqual(0, (try e.reshape(&.{ 0, 7 })).size());
+}
+
+test "fromSlice validates length" {
+    var t = try Tensor.fromSlice(testing.allocator, &.{ 2, 2 }, &.{ 1, 2, 3, 4 });
+    defer t.deinit(testing.allocator);
+
+    try testing.expectEqual(3, t.view().at(&.{ 1, 0 }));
+    try testing.expectError(error.ShapeMismatch, Tensor.fromSlice(testing.allocator, &.{ 2, 2 }, &.{ 1, 2, 3 }));
+}
+
+test "overlap detection" {
+    var t = try iota(testing.allocator, &.{ 4, 4 });
+    defer t.deinit(testing.allocator);
+    const v = t.view();
+
+    const top = try v.slice(0, 0, 2, 1);
+    const bottom = try v.slice(0, 2, 4, 1);
+
+    try testing.expect(!View.overlaps(top, bottom));
+    try testing.expect(View.overlaps(v, top));
+}
+
+test "tensor alignment is 64 bytes" {
+    var t = try Tensor.zeros(testing.allocator, &.{7});
+    defer t.deinit(testing.allocator);
+
+    try testing.expectEqual(0, @intFromPtr(t.data.ptr) % 64);
+}
+
+fn allocatingOps(allocator: Allocator) !void {
+    var a = try Tensor.zeros(allocator, &.{ 3, 4 });
+    defer a.deinit(allocator);
+    var b = try Tensor.fromSlice(allocator, &.{2}, &.{ 1, 2 });
+    defer b.deinit(allocator);
+    var c = try (try a.view().transpose()).clone(allocator);
+    defer c.deinit(allocator);
+    var d = try Tensor.full(allocator, &.{ 2, 2 }, 1);
+    defer d.deinit(allocator);
+}
+
+test "allocation failure at every point leaks nothing" {
+    try testing.checkAllAllocationFailures(testing.allocator, allocatingOps, .{});
+}
