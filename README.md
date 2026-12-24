@@ -2,7 +2,7 @@
 
 A CPU tensor engine written in Zig from first principles: strided tensor views, reference and SIMD/blocked/threaded kernels, numerical linear algebra, and forward-mode AD. Automatic Lagrangian dynamics serves as the validation demo. See [docs/spec.md](docs/spec.md) for scope and milestones.
 
-Status: Milestone 1 (tensor core).
+Status: Milestone 2 (reference operations) done. Milestone 3 (dual numbers and Lagrangian dynamics) is next.
 
 ## Toolchain
 
@@ -27,3 +27,7 @@ zig fmt --check .
 - Allocators are passed in, never stored.
 - Invalid shapes, axes or ranges return errors: `RankTooLarge`, `Overflow`, `ShapeMismatch`, `InvalidAxis`, `InvalidSlice`, `NotContiguous`, `OutOfMemory`.
 - Programmer errors are assertions, checked in Debug and ReleaseSafe: an out-of-bounds element or `select` index, writing to a broadcast view, or a `copyTo` destination whose address range overlaps the source (an exact same-layout alias is allowed and does nothing).
+- `ops` and `linalg` functions write into a caller-supplied output. The `*Alloc` variants and `linalg.solve`/`identity`/`diag` return a new `Tensor`.
+- Elementwise `binary`/`unary` broadcast their inputs to the output's shape. The output may be exactly an input (in-place); any other overlap with an input is an assertion. Reductions, `dot`/`outer`/`matvec`/`matmul` and `luSolve` require outputs that don't overlap their inputs at all. The overlap check compares address ranges, so it is conservative.
+- `reduce(.sum)` uses pairwise summation. `min`/`max` propagate NaN. `mean`/`min`/`max` of an empty tensor return `EmptyReduction`; an empty sum is 0 and an empty product is 1.
+- `linalg.luFactor` returns `Singular` when a pivot satisfies `|pivot| <= n * eps * max|A_ij|`, measured before factoring. `solve` never forms an inverse.

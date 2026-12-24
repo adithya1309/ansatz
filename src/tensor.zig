@@ -32,6 +32,19 @@ fn padShape(shape: []const usize) [max_rank]usize {
     return out;
 }
 
+pub fn broadcastShape(a: []const usize, b: []const usize, out: *[max_rank]usize) (ShapeError || error{ShapeMismatch})![]usize {
+    const rank = @max(a.len, b.len);
+    if (rank > max_rank) return error.RankTooLarge;
+    for (0..rank) |k| {
+        const da = if (k < a.len) a[a.len - 1 - k] else 1;
+        const db = if (k < b.len) b[b.len - 1 - k] else 1;
+        if (da != db and da != 1 and db != 1) return error.ShapeMismatch;
+        out[rank - 1 - k] = if (da == 1) db else da;
+    }
+    _ = try checkedSize(out[0..rank]);
+    return out[0..rank];
+}
+
 pub const Tensor = struct {
     data: []align(64) f64,
     rank: u8,
@@ -206,20 +219,15 @@ pub const View = struct {
     }
 
     pub fn broadcastTo(self: View, shape: []const usize) (ShapeError || error{ShapeMismatch})!View {
-        _ = try checkedSize(shape);
-        if (shape.len < self.rank) return error.ShapeMismatch;
+        var buf: [max_rank]usize = undefined;
+        if (!std.mem.eql(usize, try broadcastShape(self.dims(), shape, &buf), shape)) return error.ShapeMismatch;
         const lead = shape.len - self.rank;
         var out = self;
         out.rank = @intCast(shape.len);
         out.shape = padShape(shape);
         out.strides = @splat(0);
         for (self.shape[0..self.rank], self.strides[0..self.rank], 0..) |d, s, k| {
-            const target = shape[lead + k];
-            if (d == target) {
-                out.strides[lead + k] = s;
-            } else if (d != 1) {
-                return error.ShapeMismatch;
-            }
+            if (d == shape[lead + k]) out.strides[lead + k] = s;
         }
         return out;
     }
@@ -232,7 +240,7 @@ pub const View = struct {
         return .{ base + self.offset * @sizeOf(f64), base + last * @sizeOf(f64) };
     }
 
-    fn sameLayout(a: View, b: View) bool {
+    pub fn sameLayout(a: View, b: View) bool {
         return a.data.ptr == b.data.ptr and a.offset == b.offset and a.rank == b.rank and
             std.mem.eql(usize, a.dims(), b.dims()) and std.mem.eql(usize, a.steps(), b.steps());
     }
