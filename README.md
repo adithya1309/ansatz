@@ -2,7 +2,7 @@
 
 A CPU tensor engine written in Zig from first principles: strided tensor views, reference and SIMD/blocked/threaded kernels, numerical linear algebra, and forward-mode AD. Automatic Lagrangian dynamics serves as the validation demo. See [docs/spec.md](docs/spec.md) for scope and milestones.
 
-Status: Milestone 4 (kernel engine, single-threaded) done. The packed GEMM reaches 73-83% of measured single-core FMA peak and is within noise of single-threaded OpenBLAS from 128³ up. SIMD elementwise ops and reductions run 3.5-50× faster than the scalar reference kernels (1.5× for transcendentals, which stay scalar). `tensordot` reaches 0.70-0.95× of NumPy. See [docs/benchmarks.md](docs/benchmarks.md). Milestone 5 (parallel execution) is next.
+Status: Milestone 4 (kernel engine, single-threaded) done. The packed GEMM reaches 73-83% of measured single-core FMA peak and is within noise of single-threaded OpenBLAS from 128³ up. SIMD elementwise ops and reductions run 3.5-50× faster than the scalar reference kernels (1.5× for transcendentals, which stay scalar). `tensordot` reaches 0.79-1.12× of NumPy. See [docs/benchmarks.md](docs/benchmarks.md). Milestone 5 (parallel execution) is next.
 
 ## Toolchain
 
@@ -35,6 +35,7 @@ uv run --with numpy python benchmarks/numpy_elementwise.py
 - Elementwise `binary`/`unary` broadcast their inputs to the output's shape. The output may be exactly an input (in-place); any other overlap with an input is an assertion. Reductions, `dot`/`outer`/`matvec`/`matmul` and `luSolve` require outputs that don't overlap their inputs at all. The overlap check compares address ranges, so it is conservative.
 - Elementwise `binary`/`unary` take a flat `@Vector` path when every operand is contiguous and otherwise loop along the last axis. Their results are bitwise equal to `binaryReference`/`unaryReference` on every layout. `exp`, `log`, `sin`, `cos` and `pow` call scalar math per element.
 - `reduce` on a contiguous input uses vector kernels: `sum`/`mean` sum pairwise over 1024-element blocks with 4 vector accumulators, so the order differs from `reduceReference`. The error is at most `(ceil(log2 n) + 1024)·eps·Σ|x|`. `prod` stays within `2·n·eps·|p|` of the reference. `min`/`max` equal the reference in value, but on a tie between +0 and -0 the sign may differ. Non-contiguous inputs use the reference path.
+- `copyTo` (and so `clone`) copies with one `@memcpy` when both views are contiguous, and otherwise row by row along the last axis. The result is identical to `copyToReference`.
 - `reduce(.sum)` uses pairwise summation. `min`/`max` propagate NaN. `mean`/`min`/`max` of an empty tensor return `EmptyReduction`; an empty sum is 0 and an empty product is 1.
 - `linalg.luFactor` returns `Singular` when a pivot satisfies `|pivot| <= n * eps * max|A_ij|`, measured before factoring. `solve` never forms an inverse.
 - `Dual(T)` is forward-mode AD for `T = f64` or a nested `Dual`. `Dual(Dual(f64))` gives exact second derivatives. Constant exponents only for `pow`.

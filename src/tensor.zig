@@ -282,7 +282,7 @@ pub const View = struct {
         return sa[0] <= sb[1] and sb[0] <= sa[1];
     }
 
-    pub fn copyTo(self: View, dst: View) error{ShapeMismatch}!void {
+    pub fn copyToReference(self: View, dst: View) error{ShapeMismatch}!void {
         if (!std.mem.eql(usize, self.dims(), dst.dims())) return error.ShapeMismatch;
         assert(dst.isWritable());
         if (sameLayout(self, dst)) return;
@@ -291,12 +291,62 @@ pub const View = struct {
         while (it.next()) |off| dst.data[off[1]] = self.data[off[0]];
     }
 
+    pub fn copyTo(self: View, dst: View) error{ShapeMismatch}!void {
+        if (!std.mem.eql(usize, self.dims(), dst.dims())) return error.ShapeMismatch;
+        assert(dst.isWritable());
+        if (sameLayout(self, dst)) return;
+        assert(!overlaps(self, dst));
+        const n = self.size();
+        if (n == 0) return;
+        if (self.isContiguous() and dst.isContiguous()) {
+            @memcpy(dst.data[dst.offset..][0..n], self.data[self.offset..][0..n]);
+            return;
+        }
+        var rows = RowIter(2).init(.{ self, dst });
+        const len = rows.len;
+        const ss = rows.strides[0];
+        const sd = rows.strides[1];
+        const unit = std.mem.allEqual(usize, &rows.strides, 1);
+        while (rows.next()) |o| {
+            if (unit) {
+                @memcpy(dst.data[o[1]..][0..len], self.data[o[0]..][0..len]);
+            } else {
+                for (0..len) |j| dst.data[o[1] + j * sd] = self.data[o[0] + j * ss];
+            }
+        }
+    }
+
     pub fn clone(self: View, allocator: Allocator) (ShapeError || Allocator.Error)!Tensor {
         const t = try Tensor.init(allocator, self.dims());
         self.copyTo(t.view()) catch unreachable;
         return t;
     }
 };
+
+pub fn RowIter(comptime n: usize) type {
+    return struct {
+        rows: StridedIter(n),
+        len: usize,
+        strides: [n]usize,
+
+        pub fn init(views: [n]View) @This() {
+            assert(views[0].size() > 0);
+            const rank = views[0].rank;
+            if (rank == 0) return .{ .rows = StridedIter(n).init(views), .len = 1, .strides = @splat(0) };
+            var heads: [n]View = undefined;
+            var strides: [n]usize = undefined;
+            for (views, &heads, &strides) |v, *h, *s| {
+                s.* = v.strides[rank - 1];
+                h.* = v.select(rank - 1, 0) catch unreachable;
+            }
+            return .{ .rows = StridedIter(n).init(heads), .len = views[0].shape[rank - 1], .strides = strides };
+        }
+
+        pub fn next(self: *@This()) ?[n]usize {
+            return self.rows.next();
+        }
+    };
+}
 
 pub fn StridedIter(comptime n: usize) type {
     return struct {
@@ -574,6 +624,51 @@ test "merge collapses compatible axis runs without copying" {
     try testing.expectError(error.NotContiguous, swapped.merge(&.{ 2, 2 }));
     try testing.expectEqualSlices(usize, &.{ 2, 3, 2 }, (try sliced.merge(&.{ 1, 2, 1 })).dims());
     try testing.expectError(error.ShapeMismatch, t.view().merge(&.{ 2, 1 }));
+}
+
+test "copyTo matches the reference on every layout" {
+    var src = try iota(testing.allocator, &.{ 6, 10, 7 });
+    defer src.deinit(testing.allocator);
+    var row = try iota(testing.allocator, &.{7});
+    defer row.deinit(testing.allocator);
+    var dst_buf = try Tensor.zeros(testing.allocator, &.{ 10, 10, 14 });
+    defer dst_buf.deinit(testing.allocator);
+    var ref_buf = try Tensor.zeros(testing.allocator, &.{ 10, 10, 14 });
+    defer ref_buf.deinit(testing.allocator);
+    var s0 = [_]f64{3.5};
+    const scalar = try View.fromSlice(&s0, &.{});
+    var d0 = [_]f64{ 0, 0 };
+    const sources = [_]View{
+        src.view(),
+        try src.view().permute(&.{ 1, 0, 2 }),
+        try src.view().permute(&.{ 2, 1, 0 }),
+        try src.view().slice(2, 0, 7, 2),
+        try src.view().slice(1, 1, 9, 1),
+        try row.view().broadcastTo(&.{ 6, 10, 7 }),
+    };
+
+    {
+        for (sources) |sv| {
+            const sh = sv.dims();
+            var contig = try Tensor.zeros(testing.allocator, sh);
+            defer contig.deinit(testing.allocator);
+            const dst_contig = contig.view();
+            const dst_strided = try (try (try dst_buf.view().slice(0, 0, sh[0], 1)).slice(1, 0, sh[1], 1)).slice(2, 0, 2 * sh[2], 2);
+            const ref_strided = try (try (try ref_buf.view().slice(0, 0, sh[0], 1)).slice(1, 0, sh[1], 1)).slice(2, 0, 2 * sh[2], 2);
+            try sv.copyTo(dst_contig);
+            try sv.copyTo(dst_strided);
+            try sv.copyToReference(ref_strided);
+
+            var it = StridedIter(3).init(.{ sv, dst_contig, dst_strided });
+            while (it.next()) |o| {
+                try testing.expectEqual(sv.data[o[0]], dst_contig.data[o[1]]);
+                try testing.expectEqual(sv.data[o[0]], dst_strided.data[o[2]]);
+            }
+            try testing.expectEqualSlices(f64, ref_buf.data, dst_buf.data);
+        }
+        try scalar.copyTo(try View.fromSlice(d0[0..1], &.{}));
+        try testing.expectEqual(3.5, d0[0]);
+    }
 }
 
 test "tensor alignment is 64 bytes" {

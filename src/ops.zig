@@ -5,6 +5,7 @@ const tensor = @import("tensor.zig");
 const Tensor = tensor.Tensor;
 const View = tensor.View;
 const StridedIter = tensor.StridedIter;
+const RowIter = tensor.RowIter;
 const max_rank = tensor.max_rank;
 const gemm = @import("gemm.zig");
 
@@ -89,10 +90,6 @@ fn flatUnary(comptime op: UnaryOp, x: []const f64, z: []f64) void {
     while (i < z.len) : (i += 1) z[i] = applyUnary(op, f64, x[i]);
 }
 
-fn lastAxisRows(v: View) View {
-    return v.select(v.rank - 1, 0) catch unreachable;
-}
-
 pub fn binaryReference(comptime op: BinaryOp, a: View, b: View, out: View) error{ShapeMismatch}!void {
     const ab = try broadcastInput(a, out.dims());
     const bb = try broadcastInput(b, out.dims());
@@ -112,15 +109,14 @@ pub fn binary(comptime op: BinaryOp, a: View, b: View, out: View) error{ShapeMis
         flatBinary(op, flatSlice(ab), flatSlice(bb), flatSlice(out));
         return;
     }
-    if (out.rank == 0) return binaryReference(op, ab, bb, out);
-    const last = out.rank - 1;
-    const len = out.shape[last];
-    const sa = ab.strides[last];
-    const sb = bb.strides[last];
-    const so = out.strides[last];
-    var it = StridedIter(3).init(.{ lastAxisRows(ab), lastAxisRows(bb), lastAxisRows(out) });
-    while (it.next()) |o| {
-        if (sa == 1 and sb == 1 and so == 1) {
+    var rows = RowIter(3).init(.{ ab, bb, out });
+    const len = rows.len;
+    const sa = rows.strides[0];
+    const sb = rows.strides[1];
+    const so = rows.strides[2];
+    const unit = std.mem.allEqual(usize, &rows.strides, 1);
+    while (rows.next()) |o| {
+        if (unit) {
             flatBinary(op, ab.data[o[0]..][0..len], bb.data[o[1]..][0..len], out.data[o[2]..][0..len]);
         } else {
             for (0..len) |j| out.data[o[2] + j * so] = applyBinary(op, f64, ab.data[o[0] + j * sa], bb.data[o[1] + j * sb]);
@@ -150,14 +146,13 @@ pub fn unary(comptime op: UnaryOp, a: View, out: View) error{ShapeMismatch}!void
         flatUnary(op, flatSlice(ab), flatSlice(out));
         return;
     }
-    if (out.rank == 0) return unaryReference(op, ab, out);
-    const last = out.rank - 1;
-    const len = out.shape[last];
-    const sa = ab.strides[last];
-    const so = out.strides[last];
-    var it = StridedIter(2).init(.{ lastAxisRows(ab), lastAxisRows(out) });
-    while (it.next()) |o| {
-        if (sa == 1 and so == 1) {
+    var rows = RowIter(2).init(.{ ab, out });
+    const len = rows.len;
+    const sa = rows.strides[0];
+    const so = rows.strides[1];
+    const unit = std.mem.allEqual(usize, &rows.strides, 1);
+    while (rows.next()) |o| {
+        if (unit) {
             flatUnary(op, ab.data[o[0]..][0..len], out.data[o[1]..][0..len]);
         } else {
             for (0..len) |j| out.data[o[1] + j * so] = applyUnary(op, f64, ab.data[o[0] + j * sa]);
@@ -225,19 +220,33 @@ fn firstNan(x: []const f64) ?f64 {
     return null;
 }
 
+const minmax_accs = 4;
+
+// A plain select lowers to one vmaxpd/vminpd; @min/@max add a NaN fixup per lane. NaNs are caught by the mask instead.
+fn combine(comptime op: ReduceOp, acc: V, v: V) V {
+    return if (op == .min) @select(f64, v < acc, v, acc) else @select(f64, v > acc, v, acc);
+}
+
 fn flatMinMax(comptime op: ReduceOp, x: []const f64) f64 {
+    const step = minmax_accs * W;
     var i: usize = 0;
     var m = x[0];
-    if (x.len >= W) {
-        var acc: V = x[0..W].*;
-        if (@reduce(.Or, acc != acc)) return firstNan(x).?;
-        i = W;
-        while (i + W <= x.len) : (i += W) {
-            const v: V = x[i..][0..W].*;
-            if (@reduce(.Or, v != v)) return firstNan(x).?;
-            acc = if (op == .min) @min(acc, v) else @max(acc, v);
+    if (x.len >= step) {
+        var acc: [minmax_accs]V = undefined;
+        inline for (0..minmax_accs) |k| acc[k] = x[k * W ..][0..W].*;
+        var nan = acc[0] != acc[0];
+        inline for (1..minmax_accs) |k| nan = nan | (acc[k] != acc[k]);
+        i = step;
+        while (i + step <= x.len) : (i += step) {
+            inline for (0..minmax_accs) |k| {
+                const v: V = x[i + k * W ..][0..W].*;
+                nan = nan | (v != v);
+                acc[k] = combine(op, acc[k], v);
+            }
         }
-        m = if (op == .min) @reduce(.Min, acc) else @reduce(.Max, acc);
+        if (@reduce(.Or, nan)) return firstNan(x).?;
+        inline for (1..minmax_accs) |k| acc[0] = combine(op, acc[0], acc[k]);
+        m = if (op == .min) @reduce(.Min, acc[0]) else @reduce(.Max, acc[0]);
     }
     while (i < x.len) : (i += 1) {
         const e = x[i];
@@ -834,17 +843,15 @@ test "fast reductions stay within the pairwise error bound" {
 }
 
 test "fast min and max propagate NaN from the vector body and the tail" {
-    var data: [4 * W + 3]f64 = undefined;
+    var data: [12 * W + 3]f64 = undefined;
     for (&data, 0..) |*e, i| e.* = @floatFromInt(i);
     const v = try View.fromSlice(&data, &.{data.len});
 
-    {
-        for ([_]usize{ 1, 2 * W + 1, data.len - 1 }) |pos| {
-            data[pos] = std.math.nan(f64);
-            try testing.expect(std.math.isNan(try reduce(.min, v)));
-            try testing.expect(std.math.isNan(try reduce(.max, v)));
-            data[pos] = @floatFromInt(pos);
-        }
+    for ([_]usize{ 0, 1, 2 * W + 1, 5 * W + 2, 11 * W, data.len - 1 }) |pos| {
+        data[pos] = std.math.nan(f64);
+        try testing.expect(std.math.isNan(try reduce(.min, v)));
+        try testing.expect(std.math.isNan(try reduce(.max, v)));
+        data[pos] = @floatFromInt(pos);
     }
 }
 

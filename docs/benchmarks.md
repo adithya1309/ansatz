@@ -108,6 +108,8 @@ Not ablated, because they do not affect performance: the shared kernel contract,
 
 # Milestone 4b: elementwise, reductions, contraction
 
+The tables in this part are the results as of commit `5b34b89`. Two follow-ups have changed some of them since: a faster `min`/`max` and a faster `copyTo` (see "Follow-up: max and copyTo" below). The CSVs in `benchmarks/results/` hold the newer numbers.
+
 ## Elementwise and reductions, AVX-512 build (`elementwise-znver4.csv`)
 
 GB/s counts the bytes each kernel must move: 24 per element for a binary op (two reads, one write), 16 for unary, 8 for a reduction, and 8 for the broadcast add (only the output is large). The fast column is `ops.binary`/`unary`/`reduce`. The reference column is the M2 kernel (`*Reference`), which steps `StridedIter` once per element.
@@ -129,7 +131,7 @@ GB/s counts the bytes each kernel must move: 24 per element for a binary op (two
 - The reference kernels sit at 4-7 GB/s at every size, because the odometer step costs more than the arithmetic. The fast paths are 7-50× faster in cache and 4-11× faster from DRAM.
 - At 10⁷ elements, add, mul and sqrt are bound by DRAM bandwidth (29-31 GB/s). The read-only reductions reach 40-43 GB/s.
 - `exp` stays scalar libm: about 2 GB/s, 1.5× the reference because only the traversal improved. Vector transcendentals were deferred (E6).
-- `max` reaches only 43 GB/s in cache, while `sum` reaches 130-220 GB/s. Its loop runs a single accumulator and checks for NaN in every chunk, which is the likely limit (see the NumPy comparison).
+- `max` reaches only 43 GB/s in cache, while `sum` reaches 130-220 GB/s. Its loop runs a single accumulator and checks for NaN in every chunk. A follow-up fixed this, reaching 147-177 GB/s.
 - Transposed and broadcast inputs use the inner-axis loop, 3.5-12× faster than the reference. The transposed case at 3162² is limited by column-strided reads.
 - `sum` at n = 10³ takes 36-70 ns per call, and it measured anywhere from 114 to 220 GB/s across rebuilds of identical code. I put that down to code layout and make no claim at that size beyond "well above the reference".
 
@@ -153,7 +155,7 @@ tensr fast path vs NumPy 2.5.5 in GB/s (the ratio is tensr / NumPy):
 - At n = 10³, NumPy's Python call overhead of about 1 µs dominates, so those ratios measure dispatch cost, not kernels.
 - From 10⁵ up, add and mul match NumPy. tensr wins on sqrt, on sum (NumPy's sum runs at 45 GB/s in cache) and on transposed inputs.
 - tensr loses on `exp` by about 2.7×. NumPy dispatches a vectorized exp, while tensr calls scalar libm. That gap is what the deferred vector transcendentals could recover.
-- tensr loses on `max` in cache (0.38×). The single accumulator and per-chunk NaN check are the likely cause. This is the clearest next target for reductions.
+- tensr loses on `max` in cache (0.38×). After the follow-up it reaches 1.28× at 10⁵.
 - At 10⁷ the broadcast add trails (0.80×). NumPy's `np.copyto` also reaches about 55 GB/s at 10⁷ elements, against about 28 GB/s for Zig's `@memcpy`. So NumPy's large streaming writes avoid something tensr pays for, likely the read-for-ownership on stores. I did not investigate this, so the two `pct_copy` columns use different ceilings and should not be compared.
 
 ## Contraction (`contract-*.csv`, `contract-numpy.csv`)
@@ -170,7 +172,7 @@ GFLOP/s, AVX-512 build (`tensordot` takes a caller-owned workspace, per E10):
 | same, A permuted (clone fallback) | | 24.1 | 34.6 | 0.70 |
 
 - The matmul case costs `tensordot` 1-15% over calling `Packed.matmul` directly. The extra work is allocating the output. The bench allocator (`smp_allocator`) hands large blocks straight to the OS, so each call page-faults a fresh output. That fits the largest gap being at 256³, where the matmul is shortest relative to its 512 KiB output. I have not profiled this. A caller-supplied output would remove it if it matters.
-- The clone fallback is 1.8× slower than merging: the clone goes through `copyTo`, which still steps `StridedIter` per element.
+- The clone fallback is 1.8× slower than merging: the clone goes through `copyTo`, which still steps `StridedIter` per element. After the follow-up it reaches 38.7 GFLOP/s, 1.12× NumPy.
 - On the AVX2 build the matmul cases are within noise of AVX-512, and the merge case reached 58.3 GFLOP/s in that run. The rank-3 merge case varies by about 25% between runs (42.9-58.3 here, 45.3-56.2 in the ablation runs).
 
 ## Ablations (`ablations4b-znver4-run{1,2,3}.csv`)
@@ -193,3 +195,45 @@ Same rule as 4a. Every variant passed the bitwise and error-bound tests before t
 The ablations were timed on the AVX-512 build. E4 was re-checked on AVX2 after the final-code re-run came out a tie. That re-check reversed the simplification I was about to make, so a decision measured on one target can miss the other. For E1, E2, E7, E8, E9 and E10 the margins are large enough that a flip on AVX2 is not plausible. E5 was not re-checked on AVX2.
 
 Not ablated: deferring vector transcendentals (no vector version exists; E6 and the NumPy gap measure the potential), column reductions staying on the reference path (no fast version yet), and API, error and tolerance choices.
+
+## Follow-up: max and copyTo (`ablations-maxcopy-*-run{1,2}.csv`)
+
+Two open items from 4b, with every design choice ablated on both builds over two runs each, using the same rule as before.
+
+**`min`/`max`:** Zig's vector `@max` follows IEEE maxNum, where a NaN loses to a number. On AVX-512 it compiles to `vmaxpd`, `vcmpunordpd` and a masked move, all on the accumulator's dependency chain (checked in the emitted assembly). The rewrite uses three things:
+- `@select(f64, v > acc, v, acc)`, which compiles to a single `vmaxpd`
+- a NaN mask ORed in each chunk and checked once at the end, returning the first NaN as before
+- 4 accumulators
+
+**`copyTo`:** previously one `StridedIter` step per element. It now does one `@memcpy` when both views are contiguous. Otherwise it walks rows along the last axis, with a `@memcpy` per row when both last strides are 1 and an element loop when they are not. `binary`, `unary` and `copyTo` now share the row walk through `tensor.RowIter`: the third copy of the pattern, so it was extracted. Run back to back against the committed code, the extraction tied on transposed and broadcast `add` (for example 59.9/60.6 GB/s before vs 53.7/62.7 after at 316² transposed). `copyToReference` keeps the old loop, and the tests check that results are equal on every layout.
+
+GB/s at 10³ / 10⁵, the in-cache sizes these choices target. At 10⁷ every variant is DRAM-bound and ties. Each entry is run 1; run 2:
+
+| # | Decision | Options | AVX-512 | AVX2 | Kept |
+|---|---|---|---|---|---|
+| M1 | Combine op | `@select` / `@max` | 10³: 146 vs 90; 169 vs 99. 10⁵: 152 vs 114; 147 vs 112 | 10⁵: 151 vs 98; 141 vs 92 | `@select` (+31-71%) |
+| M2 | NaN check | once at the end / every chunk | 10³: 146 vs 112; 169 vs 129. 10⁵: 152 vs 134; 147 vs 125 | 10⁵: 151 vs 120; 141 vs 110 | once (+14-31%) |
+| M3 | Accumulators | 4 / 1 | 10³: 146 vs 116; 169 vs 118. 10⁵: 152 vs 133; 147 vs 129 | 10⁵: 151 vs 73; 141 vs 70 | 4 (+14-44%, 2× on AVX2) |
+| C1 | Non-contiguous copy | row walk / per-element `StridedIter` | permuted 3-D, rows of 64: 85 vs 5.3; 83 vs 5.8. Transposed 1000²: 28 vs 5.7; 25 vs 5.7 | permuted: 67 vs 5.2; 88 vs 4.7 | row walk (3-15×) |
+| C2 | Unit-stride rows | `@memcpy` / element loop | rows of 64: 85 vs 41; 83 vs 36. Rows of 1000: 35 vs 26; 32 vs 23. Rows of 8: 11.0 vs 16.1; 11.0 vs 12.4 | rows of 64: 67 vs 37; 88 vs 43. Rows of 8: 13.1 vs 11.6; 13.7 vs 11.6 | `@memcpy` (1.4-2.3× on rows of 64 and up; rows of 8 are mixed: slower on AVX-512, faster on AVX2) |
+| C3 | Both contiguous | single `@memcpy` / row walk | 10³: 183 vs 101; 186 vs 101. 2-D with rows of 8: 58 vs 14; 60 vs 14 | 10³: 208 vs 117; 198 vs 102 | single `@memcpy` (1.8-4×) |
+
+Before the fix vs after it, `max` vs the old kernel: 3.2-3.9× at 10³ and 10⁵ on both builds (2.2× in one AVX2 run at 10³). Current numbers (`elementwise-*.csv`, `contract-*.csv`):
+
+| Case | AVX-512 | AVX2 | NumPy | Before the fix (AVX-512) |
+|---|---|---|---|---|
+| max, 10³ | 171.5 GB/s | 149.8 | 13.2 | 43.2 |
+| max, 10⁵ | 147.3 | 149.6 | 114.7 | 43.3 |
+| max, 10⁷ | 41.9 | 44.1 | 44.2 | 39.5 |
+| copyTo, transposed 316² | 58.9 (reference 5.9) | 59.7 | | |
+| copyTo, column slice 316×158 | 107.5 (reference 5.9) | 110.2 | | |
+| copyTo, transposed 3162² | 9.2 (reference 2.9) | 7.2 | | |
+| tensordot, clone fallback | 38.7 GFLOP/s | 34.8 | 34.6 | 24.1 |
+| tensordot, merge | 49.8 | 49.8 | 51.8 | 42.9 |
+
+- `max` went from 0.38× to 1.28× NumPy at 10⁵ and matches it from DRAM.
+- `copyTo` is 3-18× faster than before. A transposed copy at 3162² stays limited by column-strided reads, and a cache-blocked transpose would be needed to go further.
+- The `tensordot` clone fallback improved 1.6× and now beats NumPy. The gap to the merge path shrank from 1.8× to 1.3×.
+- In this run, transposed `add` at 316² on AVX2 read 35.8 GB/s, against 48.9 earlier the same day with identical `binary` code. I treat that as run-to-run noise. The back-to-back A/B was done on AVX-512 only.
+
+Still open: `tensordot` at 256³ remains about 17% below a direct `Packed.matmul` (51.8 vs 62.5 in this run), unprofiled, probably the per-call output allocation.

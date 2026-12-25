@@ -335,6 +335,16 @@ fn RedCase(comptime op: ops.ReduceOp, comptime reference: bool) type {
     };
 }
 
+fn CopyCase(comptime reference: bool) type {
+    return struct {
+        src: View,
+        dst: View,
+        pub fn run(s: @This()) void {
+            (if (reference) s.src.copyToReference(s.dst) else s.src.copyTo(s.dst)) catch unreachable;
+        }
+    };
+}
+
 fn randomFill(t: Tensor, rng: std.Random, lo: f64, hi: f64) void {
     for (t.data) |*x| x.* = lo + rng.float(f64) * (hi - lo);
 }
@@ -362,7 +372,7 @@ fn elementwiseSuite(io: Io, arena: Allocator, allocator: Allocator, rng: std.Ran
     var fw = file.writer(io, &buf);
     const w = &fw.interface;
     try writeHeader(w, io, arena, null);
-    try w.print("# bytes moved per element: binary 24, unary 16, reduction 8, broadcast binary 8 (output only); copy ceiling is memcpy at the same n, 16 bytes per element\n", .{});
+    try w.print("# bytes moved per element: binary 24, unary 16, copyTo 16, reduction 8, broadcast binary 8 (output only); copy ceiling is memcpy at the same n, 16 bytes per element\n", .{});
     try w.print("kernel,layout,n,median_ns,q1_ns,q3_ns,gbs,pct_copy\n", .{});
 
     for ([_]usize{ 1_000, 100_000, 10_000_000 }) |n| {
@@ -411,6 +421,9 @@ fn elementwiseSuite(io: Io, arena: Allocator, allocator: Allocator, rng: std.Ran
             const name = if (ref) "add_reference" else "add";
             try writeElementwiseRow(w, name, "transposed", n, measure(io, BinCase(.add, ref){ .a = at, .b = b.view(), .c = c.view() }), 24, copy);
             try writeElementwiseRow(w, name, "broadcast", n, measure(io, BinCase(.add, ref){ .a = col.view(), .b = row.view(), .c = c.view() }), 8, copy);
+            const copy_name = if (ref) "copyTo_reference" else "copyTo";
+            try writeElementwiseRow(w, copy_name, "transposed", n, measure(io, CopyCase(ref){ .src = at, .dst = c.view() }), 16, copy);
+            try writeElementwiseRow(w, copy_name, "colslice", n / 2, measure(io, CopyCase(ref){ .src = try a.view().slice(1, 0, side / 2, 1), .dst = try c.view().slice(1, 0, side / 2, 1) }), 16, copy);
         }
     }
     try w.flush();
