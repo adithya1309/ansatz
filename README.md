@@ -2,7 +2,7 @@
 
 A CPU tensor engine written in Zig from first principles: strided tensor views, reference and SIMD/blocked/threaded kernels, numerical linear algebra, and forward-mode AD. Automatic Lagrangian dynamics serves as the validation demo. See [docs/spec.md](docs/spec.md) for scope and milestones.
 
-Status: Milestone 2 (reference operations) done. Milestone 3 (dual numbers and Lagrangian dynamics) is next.
+Status: Milestone 3 (dual numbers and Lagrangian dynamics) done. Milestone 4 (kernel engine) is next.
 
 ## Toolchain
 
@@ -17,6 +17,7 @@ Zig **0.17.1** is pinned (`build.zig.zon` `.minimum_zig_version`).
 zig build test
 zig build test -Doptimize=ReleaseSafe
 zig fmt --check .
+zig build demo -Doptimize=ReleaseSafe
 ```
 
 ## Contracts
@@ -31,3 +32,16 @@ zig fmt --check .
 - Elementwise `binary`/`unary` broadcast their inputs to the output's shape. The output may be exactly an input (in-place); any other overlap with an input is an assertion. Reductions, `dot`/`outer`/`matvec`/`matmul` and `luSolve` require outputs that don't overlap their inputs at all. The overlap check compares address ranges, so it is conservative.
 - `reduce(.sum)` uses pairwise summation. `min`/`max` propagate NaN. `mean`/`min`/`max` of an empty tensor return `EmptyReduction`; an empty sum is 0 and an empty product is 1.
 - `linalg.luFactor` returns `Singular` when a pivot satisfies `|pivot| <= n * eps * max|A_ij|`, measured before factoring. `solve` never forms an inverse.
+- `Dual(T)` is forward-mode AD for `T = f64` or a nested `Dual`. `Dual(Dual(f64))` gives exact second derivatives. Constant exponents only for `pow`.
+- AD helpers (`gradient`, `jacobian`, `hessian`) take any value with `eval(self, comptime S: type, x: []const S) S` (Jacobian: `eval(self, comptime S, x, y: []S) void`) and write row-major results into caller slices.
+- A mechanical system is any value with `lagrangian(self, comptime S: type, q: []const S, qd: []const S) S`, with no explicit time dependence. `mechanics.accelerations` forms M = d2L/dqd2 and the mixed term d2L/dqd dq by nested duals (2n^2 Lagrangian evaluations), then solves M qdd = dL/dq - (d2L/dqd dq) qd. A singular mass matrix returns `Singular`.
+
+## Energy drift (RK4)
+
+`zig build demo -Doptimize=ReleaseSafe`: double pendulum (unit masses and lengths, g = 9.81), theta1 = theta2 = 2 rad from rest, 20 s. RK4 is not symplectic, so energy drifts; drift falls about 10^4 per 10x smaller step.
+
+| dt | steps | max \|E - E0\| / \|E0\| |
+|---|---|---|
+| 1e-2 | 2,000 | 1.7e-4 |
+| 1e-3 | 20,000 | 1.1e-8 |
+| 1e-4 | 200,000 | 1.3e-12 |
