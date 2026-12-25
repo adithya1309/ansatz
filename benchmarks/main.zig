@@ -300,6 +300,178 @@ fn tilesSuite(io: Io, arena: Allocator, allocator: Allocator, rng: std.Random) !
     try w.flush();
 }
 
+const ops = tensr.ops;
+
+fn BinCase(comptime op: ops.BinaryOp, comptime reference: bool) type {
+    return struct {
+        a: View,
+        b: View,
+        c: View,
+        pub fn run(s: @This()) void {
+            const f = if (reference) ops.binaryReference else ops.binary;
+            f(op, s.a, s.b, s.c) catch unreachable;
+        }
+    };
+}
+
+fn UnCase(comptime op: ops.UnaryOp, comptime reference: bool) type {
+    return struct {
+        a: View,
+        c: View,
+        pub fn run(s: @This()) void {
+            const f = if (reference) ops.unaryReference else ops.unary;
+            f(op, s.a, s.c) catch unreachable;
+        }
+    };
+}
+
+fn RedCase(comptime op: ops.ReduceOp, comptime reference: bool) type {
+    return struct {
+        a: View,
+        pub fn run(s: @This()) void {
+            const f = if (reference) ops.reduceReference else ops.reduce;
+            std.mem.doNotOptimizeAway(f(op, s.a) catch unreachable);
+        }
+    };
+}
+
+fn randomFill(t: Tensor, rng: std.Random, lo: f64, hi: f64) void {
+    for (t.data) |*x| x.* = lo + rng.float(f64) * (hi - lo);
+}
+
+fn copyGbs(io: Io, allocator: Allocator, n: usize) !f64 {
+    const src = try allocator.alloc(f64, n);
+    defer allocator.free(src);
+    const dst = try allocator.alloc(f64, n);
+    defer allocator.free(dst);
+    @memset(src, 1);
+    @memset(dst, 0);
+    return @as(f64, @floatFromInt(16 * n)) / measure(io, Copy{ .src = src, .dst = dst }).median;
+}
+
+fn writeElementwiseRow(w: *Io.Writer, kernel: []const u8, layout: []const u8, n: usize, s: Stats, bytes_per_elem: usize, copy: f64) !void {
+    const gbs = @as(f64, @floatFromInt(bytes_per_elem * n)) / s.median;
+    try w.print("{s},{s},{d},{d:.0},{d:.0},{d:.0},{d:.3},{d:.1}\n", .{ kernel, layout, n, s.median, s.q1, s.q3, gbs, 100 * gbs / copy });
+    std.debug.print("{s:<14} {s:<11} n={d:<9} {d:>8.2} GB/s ({d:.0}% of copy)\n", .{ kernel, layout, n, gbs, 100 * gbs / copy });
+}
+
+fn elementwiseSuite(io: Io, arena: Allocator, allocator: Allocator, rng: std.Random) !void {
+    const file = try createCsv(io, arena, "elementwise");
+    defer file.close(io);
+    var buf: [4096]u8 = undefined;
+    var fw = file.writer(io, &buf);
+    const w = &fw.interface;
+    try writeHeader(w, io, arena, null);
+    try w.print("# bytes moved per element: binary 24, unary 16, reduction 8, broadcast binary 8 (output only); copy ceiling is memcpy at the same n, 16 bytes per element\n", .{});
+    try w.print("kernel,layout,n,median_ns,q1_ns,q3_ns,gbs,pct_copy\n", .{});
+
+    for ([_]usize{ 1_000, 100_000, 10_000_000 }) |n| {
+        const copy = try copyGbs(io, allocator, n);
+        var a = try Tensor.init(allocator, &.{n});
+        defer a.deinit(allocator);
+        var b = try Tensor.init(allocator, &.{n});
+        defer b.deinit(allocator);
+        var c = try Tensor.init(allocator, &.{n});
+        defer c.deinit(allocator);
+        randomFill(a, rng, 0.1, 2);
+        randomFill(b, rng, 0.1, 2);
+        const av = a.view();
+        const bv = b.view();
+        const cv = c.view();
+        inline for (.{ false, true }) |ref| {
+            const sfx = if (ref) "_reference" else "";
+            try writeElementwiseRow(w, "add" ++ sfx, "contiguous", n, measure(io, BinCase(.add, ref){ .a = av, .b = bv, .c = cv }), 24, copy);
+            try writeElementwiseRow(w, "mul" ++ sfx, "contiguous", n, measure(io, BinCase(.mul, ref){ .a = av, .b = bv, .c = cv }), 24, copy);
+            try writeElementwiseRow(w, "sqrt" ++ sfx, "contiguous", n, measure(io, UnCase(.sqrt, ref){ .a = av, .c = cv }), 16, copy);
+            try writeElementwiseRow(w, "exp" ++ sfx, "contiguous", n, measure(io, UnCase(.exp, ref){ .a = av, .c = cv }), 16, copy);
+            try writeElementwiseRow(w, "sum" ++ sfx, "contiguous", n, measure(io, RedCase(.sum, ref){ .a = av }), 8, copy);
+            try writeElementwiseRow(w, "max" ++ sfx, "contiguous", n, measure(io, RedCase(.max, ref){ .a = av }), 8, copy);
+        }
+    }
+
+    for ([_]usize{ 316, 3162 }) |side| {
+        const n = side * side;
+        const copy = try copyGbs(io, allocator, n);
+        var a = try Tensor.init(allocator, &.{ side, side });
+        defer a.deinit(allocator);
+        var b = try Tensor.init(allocator, &.{ side, side });
+        defer b.deinit(allocator);
+        var c = try Tensor.init(allocator, &.{ side, side });
+        defer c.deinit(allocator);
+        var col = try Tensor.init(allocator, &.{ side, 1 });
+        defer col.deinit(allocator);
+        var row = try Tensor.init(allocator, &.{side});
+        defer row.deinit(allocator);
+        randomFill(a, rng, -1, 1);
+        randomFill(b, rng, -1, 1);
+        randomFill(col, rng, -1, 1);
+        randomFill(row, rng, -1, 1);
+        const at = try a.view().transpose();
+        inline for (.{ false, true }) |ref| {
+            const name = if (ref) "add_reference" else "add";
+            try writeElementwiseRow(w, name, "transposed", n, measure(io, BinCase(.add, ref){ .a = at, .b = b.view(), .c = c.view() }), 24, copy);
+            try writeElementwiseRow(w, name, "broadcast", n, measure(io, BinCase(.add, ref){ .a = col.view(), .b = row.view(), .c = c.view() }), 8, copy);
+        }
+    }
+    try w.flush();
+}
+
+const Contraction = struct { a: View, axes_a: []const usize, b: View, axes_b: []const usize };
+
+const TdotCase = struct {
+    allocator: Allocator,
+    ws: *const ops.ContractWorkspace,
+    k: Contraction,
+    pub fn run(s: TdotCase) void {
+        var t = ops.tensordot(s.allocator, s.ws, s.k.a, s.k.axes_a, s.k.b, s.k.axes_b) catch unreachable;
+        t.deinit(s.allocator);
+    }
+};
+
+fn writeContractRow(w: *Io.Writer, kernel: []const u8, shape: []const u8, s: Stats, flops: f64, peak: f64) !void {
+    const g = flops / s.median;
+    try w.print("{s},{s},{d:.0},{d:.0},{d:.0},{d:.3},{d:.1}\n", .{ kernel, shape, s.median, s.q1, s.q3, g, 100 * g / peak });
+    std.debug.print("{s:<22} {s:<28} {d:>7.2} GFLOP/s ({d:.1}% of peak)\n", .{ kernel, shape, g, 100 * g / peak });
+}
+
+fn contractSuite(io: Io, arena: Allocator, allocator: Allocator, rng: std.Random) !void {
+    const peak = fmaPeak(io);
+    const file = try createCsv(io, arena, "contract");
+    defer file.close(io);
+    var buf: [4096]u8 = undefined;
+    var fw = file.writer(io, &buf);
+    const w = &fw.interface;
+    try writeHeader(w, io, arena, peak);
+    try w.print("kernel,shape,median_ns,q1_ns,q3_ns,gflops,pct_peak\n", .{});
+    var ws = try ops.ContractWorkspace.init(allocator);
+    defer ws.deinit(allocator);
+
+    for ([_]usize{ 64, 256, 512, 1024 }) |n| {
+        var p = try Problem.init(allocator, rng, n, n, n);
+        defer p.deinit(allocator);
+        const shape = try std.fmt.allocPrint(arena, "{d}x{d}x{d}", .{ n, n, n });
+        const k = Contraction{ .a = p.a.view(), .axes_a = &.{1}, .b = p.b.view(), .axes_b = &.{0} };
+        try writeContractRow(w, "packed_matmul", shape, measure(io, PackedCase(gemm.default_config){ .ws = &ws, .a = p.a.view(), .b = p.b.view(), .c = p.c.view() }), 2 * @as(f64, @floatFromInt(n * n * n)), peak);
+        try writeContractRow(w, "tensordot", shape, measure(io, TdotCase{ .allocator = allocator, .ws = &ws, .k = k }), 2 * @as(f64, @floatFromInt(n * n * n)), peak);
+    }
+
+    var a = try Tensor.init(allocator, &.{ 128, 64, 64 });
+    defer a.deinit(allocator);
+    var b = try Tensor.init(allocator, &.{ 64, 64, 128 });
+    defer b.deinit(allocator);
+    var a_swapped = try Tensor.init(allocator, &.{ 64, 128, 64 });
+    defer a_swapped.deinit(allocator);
+    randomFill(a, rng, -1, 1);
+    randomFill(b, rng, -1, 1);
+    randomFill(a_swapped, rng, -1, 1);
+    const flops: f64 = 2 * 128 * 4096 * 128;
+    const merged = Contraction{ .a = a.view(), .axes_a = &.{ 1, 2 }, .b = b.view(), .axes_b = &.{ 0, 1 } };
+    const cloned = Contraction{ .a = try a_swapped.view().permute(&.{ 1, 0, 2 }), .axes_a = &.{ 1, 2 }, .b = b.view(), .axes_b = &.{ 0, 1 } };
+    try writeContractRow(w, "tensordot_merge", "128x64x64 . 64x64x128", measure(io, TdotCase{ .allocator = allocator, .ws = &ws, .k = merged }), flops, peak);
+    try writeContractRow(w, "tensordot_clone", "(64x128x64)^T . 64x64x128", measure(io, TdotCase{ .allocator = allocator, .ws = &ws, .k = cloned }), flops, peak);
+    try w.flush();
+}
+
 pub fn main(init: std.process.Init) !void {
     if (builtin.mode != .fast) {
         std.debug.print("benchmarks must be built with -Doptimize=ReleaseFast\n", .{});
@@ -326,8 +498,16 @@ pub fn main(init: std.process.Init) !void {
         try tilesSuite(io, arena, allocator, rng);
         ran = true;
     }
+    if (all or std.mem.eql(u8, suite, "elementwise")) {
+        try elementwiseSuite(io, arena, allocator, rng);
+        ran = true;
+    }
+    if (all or std.mem.eql(u8, suite, "contract")) {
+        try contractSuite(io, arena, allocator, rng);
+        ran = true;
+    }
     if (!ran) {
-        std.debug.print("usage: zig build bench -Doptimize=ReleaseFast -- roofline|matmul|tiles|all\n", .{});
+        std.debug.print("usage: zig build bench -Doptimize=ReleaseFast -- roofline|matmul|tiles|elementwise|contract|all\n", .{});
         std.process.exit(1);
     }
 }

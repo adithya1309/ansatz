@@ -1,0 +1,30 @@
+# date: 2026-12-25
+# numpy: 2.5.5
+# python: 3.13.5
+# blas: scipy-openblas 0.3.34.237.2
+# threads: 1
+# power_scheme: Power Scheme GUID: 6fecc5ae-f350-48a5-b669-b472cb895ccf  (Turbo)
+# bytes moved per element: binary 24, unary 16, reduction 8, broadcast binary 8 (output only); copy ceiling is np.copyto at the same n, 16 bytes per element
+kernel,layout,n,median_ns,q1_ns,q3_ns,gbs,pct_copy
+add,contiguous,1000,500,495,505,48.021,97.6
+mul,contiguous,1000,505,500,549,47.521,96.6
+sqrt,contiguous,1000,1198,1187,1228,13.351,27.1
+exp,contiguous,1000,2877,2837,3094,5.561,11.3
+sum,contiguous,1000,711,705,719,11.259,22.9
+max,contiguous,1000,604,599,614,13.244,26.9
+add,contiguous,100000,20020,19410,20520,119.880,112.9
+mul,contiguous,100000,19938,19536,20414,120.373,113.3
+sqrt,contiguous,100000,90309,88900,92200,17.717,16.7
+exp,contiguous,100000,270640,253960,280280,5.912,5.6
+sum,contiguous,100000,17737,17177,18642,45.105,42.5
+max,contiguous,100000,6973,6897,7079,114.733,108.0
+add,contiguous,10000000,7493400,7413900,7706600,32.028,58.3
+mul,contiguous,10000000,7948000,7459300,8249100,30.196,54.9
+sqrt,contiguous,10000000,8937500,8791100,9304200,17.902,32.6
+exp,contiguous,10000000,26465900,26424900,27357200,6.046,11.0
+sum,contiguous,10000000,6225000,6058700,6544600,12.851,23.4
+max,contiguous,10000000,1811600,1774900,1868600,44.160,80.3
+add,transposed,99856,56233,55856,57344,42.618,37.1
+add,broadcast,99856,33769,33690,33934,23.656,20.6
+add,transposed,9998244,31413900,29876000,34391500,7.639,14.3
+add,broadcast,9998244,4604300,4546900,4689600,17.372,32.5

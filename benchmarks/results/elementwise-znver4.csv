@@ -1,0 +1,56 @@
+# date: 2026-12-25
+# zig: 0.17.1
+# optimize: fast
+# cpu: znver4
+# vector_len: 8
+# threads: 1
+# power_scheme: Power Scheme GUID: 6fecc5ae-f350-48a5-b669-b472cb895ccf  (Turbo)
+# power_mode: best performance
+# power_source: AC
+# gemm_default: mr=8 nr=24 mc=384 kc=384 nc=4080
+# bytes moved per element: binary 24, unary 16, reduction 8, broadcast binary 8 (output only); copy ceiling is memcpy at the same n, 16 bytes per element
+kernel,layout,n,median_ns,q1_ns,q3_ns,gbs,pct_copy
+add,contiguous,1000,168,167,172,142.733,57.8
+mul,contiguous,1000,180,179,182,133.126,53.9
+sqrt,contiguous,1000,471,469,476,33.970,13.8
+exp,contiguous,1000,5218,5191,5231,3.067,1.2
+sum,contiguous,1000,36,36,38,219.839,89.0
+max,contiguous,1000,185,183,190,43.206,17.5
+add_reference,contiguous,1000,3418,3389,3470,7.022,2.8
+mul_reference,contiguous,1000,3336,3297,3465,7.194,2.9
+sqrt_reference,contiguous,1000,3131,3076,3301,5.110,2.1
+exp_reference,contiguous,1000,8595,8553,8640,1.862,0.8
+sum_reference,contiguous,1000,1794,1786,1806,4.458,1.8
+max_reference,contiguous,1000,2167,2156,2218,3.691,1.5
+add,contiguous,100000,20172,19867,20791,118.978,95.4
+mul,contiguous,100000,19837,19661,21004,120.984,97.0
+sqrt,contiguous,100000,43908,42467,49075,36.440,29.2
+exp,contiguous,100000,727550,712500,751100,2.199,1.8
+sum,contiguous,100000,6218,6173,6482,128.662,103.1
+max,contiguous,100000,18475,18425,18714,43.303,34.7
+add_reference,contiguous,100000,333225,330625,341300,7.202,5.8
+mul_reference,contiguous,100000,320900,317700,333725,7.479,6.0
+sqrt_reference,contiguous,100000,307675,301300,315025,5.200,4.2
+exp_reference,contiguous,100000,1098000,1076700,1111900,1.457,1.2
+sum_reference,contiguous,100000,194550,189233,198617,4.112,3.3
+max_reference,contiguous,100000,219940,214420,246260,3.637,2.9
+add,contiguous,10000000,7799300,7700800,8053100,30.772,114.9
+mul,contiguous,10000000,8285800,8186500,8347800,28.965,108.1
+sqrt,contiguous,10000000,5193900,5044500,5389900,30.805,115.0
+exp,contiguous,10000000,74910300,74193000,75425400,2.136,8.0
+sum,contiguous,10000000,1867200,1785500,1898500,42.845,159.9
+max,contiguous,10000000,2023300,1980000,2090200,39.539,147.6
+add_reference,contiguous,10000000,34450800,34123000,35482400,6.966,26.0
+mul_reference,contiguous,10000000,34957400,34185700,35158700,6.865,25.6
+sqrt_reference,contiguous,10000000,32172200,31440200,32896800,4.973,18.6
+exp_reference,contiguous,10000000,110640700,108318500,110912000,1.446,5.4
+sum_reference,contiguous,10000000,20460400,20194100,20677000,3.910,14.6
+max_reference,contiguous,10000000,22558200,22110000,23500600,3.546,13.2
+add,transposed,99856,35675,35600,36025,67.177,53.2
+add,broadcast,99856,30106,29960,30231,26.535,21.0
+add_reference,transposed,99856,356967,353067,369367,6.714,5.3
+add_reference,broadcast,99856,355433,353667,359433,2.248,1.8
+add,transposed,9998244,20392500,19045500,21364000,11.767,43.7
+add,broadcast,9998244,5765900,5591400,6235600,13.872,51.5
+add_reference,transposed,9998244,72320300,71378000,75125700,3.318,12.3
+add_reference,broadcast,9998244,36301700,35418500,37514400,2.203,8.2

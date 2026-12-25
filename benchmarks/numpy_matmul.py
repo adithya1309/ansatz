@@ -68,7 +68,7 @@ def main():
         lines.append(f"numpy,{m},{n},{k},{med:.0f},{q1:.0f},{q3:.0f},{gflops:.3f},{pct}")
         print(f"numpy {m}x{n}x{k}: {gflops:.2f} GFLOP/s")
     RESULTS.mkdir(exist_ok=True)
-    (RESULTS / "matmul-numpy.csv").write_text("\n".join(lines) + "\n")
+    (RESULTS / "matmul-numpy.csv").write_text("\n".join(lines) + "\n", newline="\n")
 
 
 if __name__ == "__main__":

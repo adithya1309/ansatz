@@ -1,0 +1,22 @@
+# date: 2026-12-25
+# zig: 0.17.1
+# optimize: fast
+# cpu: x86_64_v3
+# vector_len: 4
+# threads: 1
+# power_scheme: Power Scheme GUID: 6fecc5ae-f350-48a5-b669-b472cb895ccf  (Turbo)
+# power_mode: best performance
+# power_source: AC
+# gemm_default: mr=6 nr=8 mc=96 kc=384 nc=4096
+# fma_peak_gflops: 78.72
+kernel,shape,median_ns,q1_ns,q3_ns,gflops,pct_peak
+packed_matmul,64x64x64,9819,9765,9873,53.397,67.8
+tensordot,64x64x64,10197,10154,10212,51.416,65.3
+packed_matmul,256x256x256,501250,499450,507400,66.942,85.0
+tensordot,256x256x256,650100,601150,728650,51.614,65.6
+packed_matmul,512x512x512,4414100,4265100,4716800,60.813,77.2
+tensordot,512x512x512,4917200,4565000,5611100,54.591,69.3
+packed_matmul,1024x1024x1024,38654000,37401800,39954300,55.557,70.6
+tensordot,1024x1024x1024,40419900,37984200,42977500,53.129,67.5
+tensordot_merge,128x64x64 . 64x64x128,2300600,2222200,2713800,58.340,74.1
+tensordot_clone,(64x128x64)^T . 64x64x128,4909900,4797700,5062900,27.336,34.7

@@ -6,6 +6,7 @@ const Tensor = tensor.Tensor;
 const View = tensor.View;
 const StridedIter = tensor.StridedIter;
 const max_rank = tensor.max_rank;
+const gemm = @import("gemm.zig");
 
 pub const BinaryOp = enum { add, sub, mul, div, pow };
 pub const UnaryOp = enum { neg, exp, log, sin, cos, sqrt, abs };
@@ -28,22 +29,102 @@ fn broadcastInput(v: View, shape: []const usize) error{ShapeMismatch}!View {
     };
 }
 
-pub fn binary(comptime op: BinaryOp, a: View, b: View, out: View) error{ShapeMismatch}!void {
+const W = std.simd.suggestVectorLength(f64) orelse 1;
+const V = @Vector(W, f64);
+
+const sum_block = 1024;
+// 4 accumulators hide FP-add latency; 1 suffices on AVX-512 but halves AVX2 throughput (docs/benchmarks.md, E4).
+const sum_accs = 4;
+
+fn applyBinary(comptime op: BinaryOp, comptime T: type, x: T, y: T) T {
+    return switch (op) {
+        .add => x + y,
+        .sub => x - y,
+        .mul => x * y,
+        .div => x / y,
+        .pow => std.math.pow(f64, x, y),
+    };
+}
+
+fn applyUnary(comptime op: UnaryOp, comptime T: type, x: T) T {
+    return switch (op) {
+        .neg => -x,
+        .exp => @exp(x),
+        .log => @log(x),
+        .sin => @sin(x),
+        .cos => @cos(x),
+        .sqrt => @sqrt(x),
+        .abs => @abs(x),
+    };
+}
+
+fn flatSlice(v: View) []f64 {
+    return v.data[v.offset..][0..v.size()];
+}
+
+fn flatBinary(comptime op: BinaryOp, x: []const f64, y: []const f64, z: []f64) void {
+    var i: usize = 0;
+    if (op != .pow) {
+        while (i + W <= z.len) : (i += W) {
+            const xv: V = x[i..][0..W].*;
+            const yv: V = y[i..][0..W].*;
+            z[i..][0..W].* = applyBinary(op, V, xv, yv);
+        }
+    }
+    while (i < z.len) : (i += 1) z[i] = applyBinary(op, f64, x[i], y[i]);
+}
+
+fn flatUnary(comptime op: UnaryOp, x: []const f64, z: []f64) void {
+    const arithmetic = switch (op) {
+        .neg, .abs, .sqrt => true,
+        .exp, .log, .sin, .cos => false,
+    };
+    var i: usize = 0;
+    if (arithmetic) {
+        while (i + W <= z.len) : (i += W) {
+            const xv: V = x[i..][0..W].*;
+            z[i..][0..W].* = applyUnary(op, V, xv);
+        }
+    }
+    while (i < z.len) : (i += 1) z[i] = applyUnary(op, f64, x[i]);
+}
+
+fn lastAxisRows(v: View) View {
+    return v.select(v.rank - 1, 0) catch unreachable;
+}
+
+pub fn binaryReference(comptime op: BinaryOp, a: View, b: View, out: View) error{ShapeMismatch}!void {
     const ab = try broadcastInput(a, out.dims());
     const bb = try broadcastInput(b, out.dims());
     assertCanWrite(out, ab);
     assertCanWrite(out, bb);
     var it = StridedIter(3).init(.{ ab, bb, out });
+    while (it.next()) |o| out.data[o[2]] = applyBinary(op, f64, ab.data[o[0]], bb.data[o[1]]);
+}
+
+pub fn binary(comptime op: BinaryOp, a: View, b: View, out: View) error{ShapeMismatch}!void {
+    const ab = try broadcastInput(a, out.dims());
+    const bb = try broadcastInput(b, out.dims());
+    assertCanWrite(out, ab);
+    assertCanWrite(out, bb);
+    if (out.size() == 0) return;
+    if (ab.isContiguous() and bb.isContiguous() and out.isContiguous()) {
+        flatBinary(op, flatSlice(ab), flatSlice(bb), flatSlice(out));
+        return;
+    }
+    if (out.rank == 0) return binaryReference(op, ab, bb, out);
+    const last = out.rank - 1;
+    const len = out.shape[last];
+    const sa = ab.strides[last];
+    const sb = bb.strides[last];
+    const so = out.strides[last];
+    var it = StridedIter(3).init(.{ lastAxisRows(ab), lastAxisRows(bb), lastAxisRows(out) });
     while (it.next()) |o| {
-        const x = ab.data[o[0]];
-        const y = bb.data[o[1]];
-        out.data[o[2]] = switch (op) {
-            .add => x + y,
-            .sub => x - y,
-            .mul => x * y,
-            .div => x / y,
-            .pow => std.math.pow(f64, x, y),
-        };
+        if (sa == 1 and sb == 1 and so == 1) {
+            flatBinary(op, ab.data[o[0]..][0..len], bb.data[o[1]..][0..len], out.data[o[2]..][0..len]);
+        } else {
+            for (0..len) |j| out.data[o[2] + j * so] = applyBinary(op, f64, ab.data[o[0] + j * sa], bb.data[o[1] + j * sb]);
+        }
     }
 }
 
@@ -54,21 +135,33 @@ pub fn binaryAlloc(allocator: Allocator, comptime op: BinaryOp, a: View, b: View
     return t;
 }
 
-pub fn unary(comptime op: UnaryOp, a: View, out: View) error{ShapeMismatch}!void {
+pub fn unaryReference(comptime op: UnaryOp, a: View, out: View) error{ShapeMismatch}!void {
     const ab = try broadcastInput(a, out.dims());
     assertCanWrite(out, ab);
     var it = StridedIter(2).init(.{ ab, out });
+    while (it.next()) |o| out.data[o[1]] = applyUnary(op, f64, ab.data[o[0]]);
+}
+
+pub fn unary(comptime op: UnaryOp, a: View, out: View) error{ShapeMismatch}!void {
+    const ab = try broadcastInput(a, out.dims());
+    assertCanWrite(out, ab);
+    if (out.size() == 0) return;
+    if (ab.isContiguous() and out.isContiguous()) {
+        flatUnary(op, flatSlice(ab), flatSlice(out));
+        return;
+    }
+    if (out.rank == 0) return unaryReference(op, ab, out);
+    const last = out.rank - 1;
+    const len = out.shape[last];
+    const sa = ab.strides[last];
+    const so = out.strides[last];
+    var it = StridedIter(2).init(.{ lastAxisRows(ab), lastAxisRows(out) });
     while (it.next()) |o| {
-        const x = ab.data[o[0]];
-        out.data[o[1]] = switch (op) {
-            .neg => -x,
-            .exp => @exp(x),
-            .log => @log(x),
-            .sin => @sin(x),
-            .cos => @cos(x),
-            .sqrt => @sqrt(x),
-            .abs => @abs(x),
-        };
+        if (sa == 1 and so == 1) {
+            flatUnary(op, ab.data[o[0]..][0..len], out.data[o[1]..][0..len]);
+        } else {
+            for (0..len) |j| out.data[o[1] + j * so] = applyUnary(op, f64, ab.data[o[0] + j * sa]);
+        }
     }
 }
 
@@ -98,7 +191,63 @@ fn pairwiseSum(v: View) f64 {
     return pairwiseSum(lo) + pairwiseSum(hi);
 }
 
-pub fn reduce(comptime op: ReduceOp, a: View) error{EmptyReduction}!f64 {
+fn flatSum(x: []const f64) f64 {
+    if (x.len > sum_block) {
+        const half = x.len / 2;
+        return flatSum(x[0..half]) + flatSum(x[half..]);
+    }
+    const step = sum_accs * W;
+    var acc: [sum_accs]V = undefined;
+    inline for (0..sum_accs) |k| acc[k] = @splat(0);
+    var i: usize = 0;
+    while (i + step <= x.len) : (i += step) {
+        inline for (0..sum_accs) |k| acc[k] += @as(V, x[i + k * W ..][0..W].*);
+    }
+    inline for (1..sum_accs) |k| acc[0] += acc[k];
+    var s = @reduce(.Add, acc[0]);
+    while (i < x.len) : (i += 1) s += x[i];
+    return s;
+}
+
+fn flatProd(x: []const f64) f64 {
+    var i: usize = 0;
+    var acc: V = @splat(1);
+    while (i + W <= x.len) : (i += W) acc *= @as(V, x[i..][0..W].*);
+    var p = @reduce(.Mul, acc);
+    while (i < x.len) : (i += 1) p *= x[i];
+    return p;
+}
+
+fn firstNan(x: []const f64) ?f64 {
+    for (x) |e| {
+        if (std.math.isNan(e)) return e;
+    }
+    return null;
+}
+
+fn flatMinMax(comptime op: ReduceOp, x: []const f64) f64 {
+    var i: usize = 0;
+    var m = x[0];
+    if (x.len >= W) {
+        var acc: V = x[0..W].*;
+        if (@reduce(.Or, acc != acc)) return firstNan(x).?;
+        i = W;
+        while (i + W <= x.len) : (i += W) {
+            const v: V = x[i..][0..W].*;
+            if (@reduce(.Or, v != v)) return firstNan(x).?;
+            acc = if (op == .min) @min(acc, v) else @max(acc, v);
+        }
+        m = if (op == .min) @reduce(.Min, acc) else @reduce(.Max, acc);
+    }
+    while (i < x.len) : (i += 1) {
+        const e = x[i];
+        if (std.math.isNan(e)) return firstNan(x).?;
+        if (if (op == .min) e < m else e > m) m = e;
+    }
+    return m;
+}
+
+pub fn reduceReference(comptime op: ReduceOp, a: View) error{EmptyReduction}!f64 {
     const n = a.size();
     switch (op) {
         .sum => return pairwiseSum(a),
@@ -124,6 +273,17 @@ pub fn reduce(comptime op: ReduceOp, a: View) error{EmptyReduction}!f64 {
             return m;
         },
     }
+}
+
+pub fn reduce(comptime op: ReduceOp, a: View) error{EmptyReduction}!f64 {
+    if (a.size() == 0 or !a.isContiguous()) return reduceReference(op, a);
+    const x = flatSlice(a);
+    return switch (op) {
+        .sum => flatSum(x),
+        .mean => flatSum(x) / @as(f64, @floatFromInt(x.len)),
+        .prod => flatProd(x),
+        .min, .max => flatMinMax(op, x),
+    };
 }
 
 pub fn reduceAxis(comptime op: ReduceOp, a: View, axis: usize, out: View) error{ InvalidAxis, ShapeMismatch, EmptyReduction }!void {
@@ -204,6 +364,66 @@ pub fn batchedMatmul(a: View, b: View, c: View) error{ShapeMismatch}!void {
     for (0..a.shape[0]) |i| {
         try matmul(a.select(0, i) catch unreachable, b.select(0, i) catch unreachable, c.select(0, i) catch unreachable);
     }
+}
+
+pub const ContractWorkspace = gemm.Packed(gemm.default_config).Workspace;
+
+pub const ContractError = tensor.ShapeError || Allocator.Error || error{ InvalidAxis, ShapeMismatch };
+
+fn contractionOperand(allocator: Allocator, v: View, groups: []const usize, copy: *?Tensor) (tensor.ShapeError || Allocator.Error)!View {
+    if (v.merge(groups)) |m| return m else |_| {}
+    copy.* = try v.clone(allocator);
+    return copy.*.?.view().merge(groups) catch unreachable;
+}
+
+pub fn tensordot(allocator: Allocator, ws: *const ContractWorkspace, a: View, axes_a: []const usize, b: View, axes_b: []const usize) ContractError!Tensor {
+    if (axes_a.len != axes_b.len) return error.ShapeMismatch;
+    const nc = axes_a.len;
+    var in_a: [max_rank]bool = @splat(false);
+    var in_b: [max_rank]bool = @splat(false);
+    for (axes_a, axes_b) |x, y| {
+        if (x >= a.rank or y >= b.rank or in_a[x] or in_b[y]) return error.InvalidAxis;
+        in_a[x] = true;
+        in_b[y] = true;
+        if (a.shape[x] != b.shape[y]) return error.ShapeMismatch;
+    }
+    const nfa = a.rank - nc;
+    const nfb = b.rank - nc;
+    if (nfa + nfb > max_rank) return error.RankTooLarge;
+
+    var perm_a: [max_rank]usize = undefined;
+    var perm_b: [max_rank]usize = undefined;
+    var out_shape: [max_rank]usize = undefined;
+    var fa: usize = 0;
+    for (0..a.rank) |k| {
+        if (in_a[k]) continue;
+        perm_a[fa] = k;
+        out_shape[fa] = a.shape[k];
+        fa += 1;
+    }
+    @memcpy(perm_a[nfa..a.rank], axes_a);
+    @memcpy(perm_b[0..nc], axes_b);
+    var fb: usize = nc;
+    for (0..b.rank) |k| {
+        if (in_b[k]) continue;
+        perm_b[fb] = k;
+        out_shape[nfa + fb - nc] = b.shape[k];
+        fb += 1;
+    }
+    const pa = a.permute(perm_a[0..a.rank]) catch unreachable;
+    const pb = b.permute(perm_b[0..b.rank]) catch unreachable;
+
+    var out = try Tensor.init(allocator, out_shape[0 .. nfa + nfb]);
+    errdefer out.deinit(allocator);
+    var copy_a: ?Tensor = null;
+    defer if (copy_a) |*t| t.deinit(allocator);
+    var copy_b: ?Tensor = null;
+    defer if (copy_b) |*t| t.deinit(allocator);
+    const a2 = try contractionOperand(allocator, pa, &.{ nfa, nc }, &copy_a);
+    const b2 = try contractionOperand(allocator, pb, &.{ nc, nfb }, &copy_b);
+    const c2 = out.view().merge(&.{ nfa, nfb }) catch unreachable;
+    gemm.Packed(gemm.default_config).matmul(ws, a2, b2, c2) catch unreachable;
+    return out;
 }
 
 const testing = std.testing;
@@ -481,6 +701,324 @@ test "batchedMatmul equals per-batch matmul" {
         try expectAllClose(single.view(), try c.view().select(0, i), 0);
     }
     try testing.expectError(error.ShapeMismatch, batchedMatmul(a.view(), a.view(), c.view()));
+}
+
+const binary_ops = .{ BinaryOp.add, BinaryOp.sub, BinaryOp.mul, BinaryOp.div, BinaryOp.pow };
+const unary_ops = .{ UnaryOp.neg, UnaryOp.exp, UnaryOp.log, UnaryOp.sin, UnaryOp.cos, UnaryOp.sqrt, UnaryOp.abs };
+
+fn positiveTensor(rng: std.Random, shape: []const usize) !Tensor {
+    const t = try Tensor.init(testing.allocator, shape);
+    for (t.data) |*x| x.* = 0.1 + rng.float(f64) * 1.9;
+    return t;
+}
+
+fn expectBitwise(expected: View, actual: View) !void {
+    var it = StridedIter(2).init(.{ expected, actual });
+    while (it.next()) |o| {
+        try testing.expectEqual(@as(u64, @bitCast(expected.data[o[0]])), @as(u64, @bitCast(actual.data[o[1]])));
+    }
+}
+
+test "elementwise fast paths match the reference bitwise on every layout" {
+    var prng = std.Random.DefaultPrng.init(50);
+    const rng = prng.random();
+    var m = try positiveTensor(rng, &.{ 5, 37 });
+    defer m.deinit(testing.allocator);
+    var mt = try positiveTensor(rng, &.{ 37, 5 });
+    defer mt.deinit(testing.allocator);
+    var wide = try positiveTensor(rng, &.{ 5, 74 });
+    defer wide.deinit(testing.allocator);
+    var col = try positiveTensor(rng, &.{ 5, 1 });
+    defer col.deinit(testing.allocator);
+    var row = try positiveTensor(rng, &.{37});
+    defer row.deinit(testing.allocator);
+    var s = [_]f64{1.7};
+    const scalar = try View.fromSlice(&s, &.{});
+    const t = try mt.view().transpose();
+    const stepped = try wide.view().slice(1, 0, 74, 2);
+    const pairs = [_][2]View{ .{ m.view(), m.view() }, .{ t, m.view() }, .{ stepped, t }, .{ col.view(), row.view() }, .{ m.view(), scalar } };
+    var ref = try Tensor.init(testing.allocator, &.{ 5, 37 });
+    defer ref.deinit(testing.allocator);
+    var out = try Tensor.init(testing.allocator, &.{ 5, 37 });
+    defer out.deinit(testing.allocator);
+    var out_t_buf = try Tensor.init(testing.allocator, &.{ 37, 5 });
+    defer out_t_buf.deinit(testing.allocator);
+    const out_t = try out_t_buf.view().transpose();
+    var r0 = [_]f64{ 0, 0 };
+    const ref0 = try View.fromSlice(r0[0..1], &.{});
+    const out0 = try View.fromSlice(r0[1..2], &.{});
+
+    {
+        for (pairs) |p| {
+            inline for (binary_ops) |op| {
+                try binaryReference(op, p[0], p[1], ref.view());
+                try binary(op, p[0], p[1], out.view());
+                try expectBitwise(ref.view(), out.view());
+                try binary(op, p[0], p[1], out_t);
+                try expectBitwise(ref.view(), out_t);
+            }
+            inline for (unary_ops) |op| {
+                try unaryReference(op, p[0], ref.view());
+                try unary(op, p[0], out.view());
+                try expectBitwise(ref.view(), out.view());
+                try unary(op, p[0], out_t);
+                try expectBitwise(ref.view(), out_t);
+            }
+        }
+        try binaryReference(.mul, scalar, scalar, ref0);
+        try binary(.mul, scalar, scalar, out0);
+        try expectBitwise(ref0, out0);
+    }
+}
+
+test "in-place fast paths match the reference bitwise" {
+    var prng = std.Random.DefaultPrng.init(51);
+    const rng = prng.random();
+    var a = try positiveTensor(rng, &.{ 6, 41 });
+    defer a.deinit(testing.allocator);
+    var b = try positiveTensor(rng, &.{ 6, 41 });
+    defer b.deinit(testing.allocator);
+    var ref = try Tensor.init(testing.allocator, &.{ 6, 41 });
+    defer ref.deinit(testing.allocator);
+    try binaryReference(.div, a.view(), b.view(), ref.view());
+    try unaryReference(.sqrt, ref.view(), ref.view());
+
+    try binary(.div, a.view(), b.view(), a.view());
+    try unary(.sqrt, a.view(), a.view());
+
+    try expectBitwise(ref.view(), a.view());
+}
+
+fn compensatedSum(x: []const f64) [2]f64 {
+    var s: f64 = 0;
+    var c: f64 = 0;
+    var abs: f64 = 0;
+    for (x) |v| {
+        const y = v - c;
+        const t = s + y;
+        c = (t - s) - y;
+        s = t;
+        abs += @abs(v);
+    }
+    return .{ s, abs };
+}
+
+test "fast reductions stay within the pairwise error bound" {
+    var prng = std.Random.DefaultPrng.init(52);
+    const rng = prng.random();
+    const eps = std.math.floatEps(f64);
+    for ([_]usize{ 1, 7, 4 * W + 3, 100_000, 1_000_000 }) |n| {
+        var x = try randomTensor(testing.allocator, rng, &.{n});
+        defer x.deinit(testing.allocator);
+        var near_one = try Tensor.init(testing.allocator, &.{n});
+        defer near_one.deinit(testing.allocator);
+        for (near_one.data) |*e| e.* = 1 + (rng.float(f64) * 2 - 1) * 1e-3;
+        const exact = compensatedSum(x.data);
+        const ref_prod = try reduceReference(.prod, near_one.view());
+        const nf: f64 = @floatFromInt(n);
+
+        {
+            const sum = try reduce(.sum, x.view());
+            const mean = try reduce(.mean, x.view());
+            const prod = try reduce(.prod, near_one.view());
+
+            // Pairwise bound: (log2 n levels + one base block) * eps * sum|x|, plus the compensated sum's own 2 eps.
+            const bound = (@ceil(std.math.log2(nf)) + sum_block + 2) * eps * exact[1];
+            try testing.expect(@abs(sum - exact[0]) <= bound);
+            try testing.expect(@abs(mean - exact[0] / nf) <= bound / nf + eps * @abs(exact[0] / nf));
+            try testing.expect(@abs(prod - ref_prod) <= 2 * nf * eps * @abs(ref_prod));
+            try testing.expectEqual(try reduceReference(.min, x.view()), try reduce(.min, x.view()));
+            try testing.expectEqual(try reduceReference(.max, x.view()), try reduce(.max, x.view()));
+        }
+    }
+}
+
+test "fast min and max propagate NaN from the vector body and the tail" {
+    var data: [4 * W + 3]f64 = undefined;
+    for (&data, 0..) |*e, i| e.* = @floatFromInt(i);
+    const v = try View.fromSlice(&data, &.{data.len});
+
+    {
+        for ([_]usize{ 1, 2 * W + 1, data.len - 1 }) |pos| {
+            data[pos] = std.math.nan(f64);
+            try testing.expect(std.math.isNan(try reduce(.min, v)));
+            try testing.expect(std.math.isNan(try reduce(.max, v)));
+            data[pos] = @floatFromInt(pos);
+        }
+    }
+}
+
+test "reduceAxis over the last axis matches per-row reference reductions" {
+    var prng = std.Random.DefaultPrng.init(53);
+    var a = try randomTensor(testing.allocator, prng.random(), &.{ 5, 300 });
+    defer a.deinit(testing.allocator);
+    var sums = try Tensor.init(testing.allocator, &.{5});
+    defer sums.deinit(testing.allocator);
+    var maxes = try Tensor.init(testing.allocator, &.{5});
+    defer maxes.deinit(testing.allocator);
+
+    try reduceAxis(.sum, a.view(), 1, sums.view());
+    try reduceAxis(.max, a.view(), 1, maxes.view());
+
+    for (0..5) |i| {
+        const r = try a.view().select(0, i);
+        try testing.expectApproxEqAbs(try reduceReference(.sum, r), sums.data[i], 1e-12);
+        try testing.expectEqual(try reduceReference(.max, r), maxes.data[i]);
+    }
+}
+
+fn naiveTensordot(a: View, axes_a: []const usize, b: View, axes_b: []const usize, comptime absolute: bool) !Tensor {
+    var free_a: [max_rank]usize = undefined;
+    var free_b: [max_rank]usize = undefined;
+    var shape: [max_rank]usize = undefined;
+    var nfa: usize = 0;
+    var nfb: usize = 0;
+    for (0..a.rank) |k| {
+        if (std.mem.indexOfScalar(usize, axes_a, k) == null) {
+            free_a[nfa] = k;
+            shape[nfa] = a.shape[k];
+            nfa += 1;
+        }
+    }
+    for (0..b.rank) |k| {
+        if (std.mem.indexOfScalar(usize, axes_b, k) == null) {
+            free_b[nfb] = k;
+            shape[nfa + nfb] = b.shape[k];
+            nfb += 1;
+        }
+    }
+    var kdim: usize = 1;
+    for (axes_a) |x| kdim *= a.shape[x];
+    const out = try Tensor.zeros(testing.allocator, shape[0 .. nfa + nfb]);
+    for (out.data, 0..) |*o, flat| {
+        var ia: [max_rank]usize = undefined;
+        var ib: [max_rank]usize = undefined;
+        var rem = flat;
+        var k = nfa + nfb;
+        while (k > 0) {
+            k -= 1;
+            const i = rem % shape[k];
+            rem /= shape[k];
+            if (k < nfa) ia[free_a[k]] = i else ib[free_b[k - nfa]] = i;
+        }
+        var sum: f64 = 0;
+        for (0..kdim) |c| {
+            var crem = c;
+            var j = axes_a.len;
+            while (j > 0) {
+                j -= 1;
+                const i = crem % a.shape[axes_a[j]];
+                crem /= a.shape[axes_a[j]];
+                ia[axes_a[j]] = i;
+                ib[axes_b[j]] = i;
+            }
+            const x = a.at(ia[0..a.rank]);
+            const y = b.at(ib[0..b.rank]);
+            sum += if (absolute) @abs(x * y) else x * y;
+        }
+        o.* = sum;
+    }
+    return out;
+}
+
+// Dot-product rounding bound per output element: 2 k eps (|A||B|), plus a tiny absolute floor.
+fn expectContraction(a: View, axes_a: []const usize, b: View, axes_b: []const usize, got: View) !void {
+    var ref = try naiveTensordot(a, axes_a, b, axes_b, false);
+    defer ref.deinit(testing.allocator);
+    var mag = try naiveTensordot(a, axes_a, b, axes_b, true);
+    defer mag.deinit(testing.allocator);
+    try testing.expectEqualSlices(usize, ref.view().dims(), got.dims());
+    var kdim: f64 = 1;
+    for (axes_a) |x| kdim *= @floatFromInt(a.shape[x]);
+    const gamma = 2 * kdim * std.math.floatEps(f64);
+    var it = StridedIter(2).init(.{ ref.view(), got });
+    while (it.next()) |o| {
+        try testing.expect(@abs(ref.data[o[0]] - got.data[o[1]]) <= gamma * mag.data[o[0]] + 1e-300);
+    }
+}
+
+test "tensordot matches a naive contraction" {
+    var prng = std.Random.DefaultPrng.init(54);
+    const rng = prng.random();
+    var m75 = try randomTensor(testing.allocator, rng, &.{ 7, 5 });
+    defer m75.deinit(testing.allocator);
+    var m59 = try randomTensor(testing.allocator, rng, &.{ 5, 9 });
+    defer m59.deinit(testing.allocator);
+    var t465 = try randomTensor(testing.allocator, rng, &.{ 4, 6, 5 });
+    defer t465.deinit(testing.allocator);
+    var t536 = try randomTensor(testing.allocator, rng, &.{ 5, 3, 6 });
+    defer t536.deinit(testing.allocator);
+    var v3 = try randomTensor(testing.allocator, rng, &.{3});
+    defer v3.deinit(testing.allocator);
+    var v4 = try randomTensor(testing.allocator, rng, &.{4});
+    defer v4.deinit(testing.allocator);
+    var m34 = try randomTensor(testing.allocator, rng, &.{ 3, 4 });
+    defer m34.deinit(testing.allocator);
+    var m43 = try randomTensor(testing.allocator, rng, &.{ 4, 3 });
+    defer m43.deinit(testing.allocator);
+    var base = try randomTensor(testing.allocator, rng, &.{ 6, 4, 5 });
+    defer base.deinit(testing.allocator);
+    var m53 = try randomTensor(testing.allocator, rng, &.{ 5, 3 });
+    defer m53.deinit(testing.allocator);
+    var m57 = try randomTensor(testing.allocator, rng, &.{ 5, 7 });
+    defer m57.deinit(testing.allocator);
+    var empty = try Tensor.zeros(testing.allocator, &.{ 0, 5 });
+    defer empty.deinit(testing.allocator);
+    const transposed = try m57.view().transpose();
+    const unmergeable = try base.view().permute(&.{ 1, 0, 2 });
+    const Case = struct { View, []const usize, View, []const usize };
+    const cases = [_]Case{
+        .{ m75.view(), &.{1}, m59.view(), &.{0} },
+        .{ t465.view(), &.{ 2, 1 }, t536.view(), &.{ 0, 2 } },
+        .{ v3.view(), &.{}, v4.view(), &.{} },
+        .{ m34.view(), &.{ 0, 1 }, m43.view(), &.{ 1, 0 } },
+        .{ transposed, &.{1}, m59.view(), &.{0} },
+        .{ unmergeable, &.{2}, m53.view(), &.{0} },
+        .{ empty.view(), &.{1}, m59.view(), &.{0} },
+    };
+
+    var ws = try ContractWorkspace.init(testing.allocator);
+    defer ws.deinit(testing.allocator);
+
+    for (cases) |c| {
+        var got = try tensordot(testing.allocator, &ws, c[0], c[1], c[2], c[3]);
+        defer got.deinit(testing.allocator);
+
+        try expectContraction(c[0], c[1], c[2], c[3], got.view());
+    }
+}
+
+test "tensordot rejects bad axes and shapes" {
+    var a = try Tensor.zeros(testing.allocator, &.{ 2, 3 });
+    defer a.deinit(testing.allocator);
+    var b = try Tensor.zeros(testing.allocator, &.{ 3, 2 });
+    defer b.deinit(testing.allocator);
+    var big = try Tensor.zeros(testing.allocator, &.{ 1, 1, 1, 1, 1 });
+    defer big.deinit(testing.allocator);
+    const al = testing.allocator;
+    var ws = try ContractWorkspace.init(al);
+    defer ws.deinit(al);
+
+    try testing.expectError(error.ShapeMismatch, tensordot(al, &ws, a.view(), &.{1}, b.view(), &.{}));
+    try testing.expectError(error.ShapeMismatch, tensordot(al, &ws, a.view(), &.{0}, b.view(), &.{0}));
+    try testing.expectError(error.InvalidAxis, tensordot(al, &ws, a.view(), &.{2}, b.view(), &.{0}));
+    try testing.expectError(error.InvalidAxis, tensordot(al, &ws, a.view(), &.{ 1, 1 }, b.view(), &.{ 0, 1 }));
+    try testing.expectError(error.RankTooLarge, tensordot(al, &ws, big.view(), &.{}, big.view(), &.{}));
+}
+
+fn allocatingContraction(allocator: Allocator) !void {
+    var base = try Tensor.zeros(allocator, &.{ 6, 4, 5 });
+    defer base.deinit(allocator);
+    var b = try Tensor.zeros(allocator, &.{ 5, 3 });
+    defer b.deinit(allocator);
+    var ws = try ContractWorkspace.init(allocator);
+    defer ws.deinit(allocator);
+    var c = try tensordot(allocator, &ws, try base.view().permute(&.{ 1, 0, 2 }), &.{2}, b.view(), &.{0});
+    defer c.deinit(allocator);
+}
+
+test "allocation failure in tensordot leaks nothing" {
+    try testing.checkAllAllocationFailures(testing.allocator, allocatingContraction, .{});
 }
 
 fn allocatingOps(allocator: Allocator) !void {

@@ -1,0 +1,13 @@
+# date: 2026-12-25
+# numpy: 2.5.5
+# python: 3.13.5
+# blas: scipy-openblas 0.3.34.237.2
+# threads: 1
+# power_scheme: Power Scheme GUID: 6fecc5ae-f350-48a5-b669-b472cb895ccf  (Turbo)
+kernel,shape,median_ns,q1_ns,q3_ns,gflops
+np.tensordot,64x64x64,10783,10690,10859,48.623
+np.tensordot,256x256x256,508850,505750,512450,65.942
+np.tensordot,512x512x512,4830000,4521600,5220800,55.577
+np.tensordot,1024x1024x1024,36370900,34813200,36929400,59.044
+np.tensordot,128x64x64 . 64x64x128,2592800,2408600,2917500,51.766
+np.tensordot,(64x128x64)^T . 64x64x128,3875800,3330600,4561900,34.630

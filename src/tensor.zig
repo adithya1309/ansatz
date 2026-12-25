@@ -218,6 +218,37 @@ pub const View = struct {
         return out;
     }
 
+    pub fn merge(self: View, groups: []const usize) error{ ShapeMismatch, NotContiguous }!View {
+        var total: usize = 0;
+        for (groups) |g| total += g;
+        if (total != self.rank or groups.len > max_rank) return error.ShapeMismatch;
+        var out = self;
+        out.rank = @intCast(groups.len);
+        out.shape = @splat(0);
+        out.strides = @splat(0);
+        var axis: usize = 0;
+        for (groups, 0..) |g, k| {
+            var dim: usize = 1;
+            for (self.shape[axis .. axis + g]) |d| dim *= d;
+            var stride: usize = 1;
+            var expected: ?usize = null;
+            var t = axis + g;
+            while (dim != 0 and t > axis) {
+                t -= 1;
+                const d = self.shape[t];
+                if (d == 1) continue;
+                if (expected) |e| {
+                    if (self.strides[t] != e) return error.NotContiguous;
+                } else stride = self.strides[t];
+                expected = self.strides[t] * d;
+            }
+            out.shape[k] = dim;
+            out.strides[k] = if (dim == 0) 0 else stride;
+            axis += g;
+        }
+        return out;
+    }
+
     pub fn broadcastTo(self: View, shape: []const usize) (ShapeError || error{ShapeMismatch})!View {
         var buf: [max_rank]usize = undefined;
         if (!std.mem.eql(usize, try broadcastShape(self.dims(), shape, &buf), shape)) return error.ShapeMismatch;
@@ -524,6 +555,25 @@ test "overlap detection" {
 
     try testing.expect(!View.overlaps(top, bottom));
     try testing.expect(View.overlaps(v, top));
+}
+
+test "merge collapses compatible axis runs without copying" {
+    var t = try iota(testing.allocator, &.{ 2, 3, 1, 4 });
+    defer t.deinit(testing.allocator);
+
+    const flat = try t.view().merge(&.{ 2, 2 });
+    const lead = try t.view().merge(&.{ 0, 4 });
+    const swapped = try t.view().permute(&.{ 1, 0, 2, 3 });
+    const sliced = try t.view().slice(3, 0, 4, 2);
+
+    try testing.expectEqualSlices(usize, &.{ 6, 4 }, flat.dims());
+    try testing.expectEqualSlices(usize, &.{ 4, 1 }, flat.steps());
+    try testing.expectEqualSlices(usize, &.{ 1, 24 }, lead.dims());
+    try testing.expectEqual(t.data.ptr, flat.data.ptr);
+    try testing.expectEqual(17, flat.at(&.{ 4, 1 }));
+    try testing.expectError(error.NotContiguous, swapped.merge(&.{ 2, 2 }));
+    try testing.expectEqualSlices(usize, &.{ 2, 3, 2 }, (try sliced.merge(&.{ 1, 2, 1 })).dims());
+    try testing.expectError(error.ShapeMismatch, t.view().merge(&.{ 2, 1 }));
 }
 
 test "tensor alignment is 64 bytes" {
