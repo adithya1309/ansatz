@@ -1,0 +1,17 @@
+# date: 2026-12-25
+# zig: 0.17.1
+# optimize: fast
+# cpu: x86_64_v3
+# vector_len: 4
+# threads: 1
+# power_scheme: Power Scheme GUID: 6fecc5ae-f350-48a5-b669-b472cb895ccf  (Turbo)
+# power_mode: best performance
+# power_source: AC
+# gemm_default: mr=6 nr=8 mc=96 kc=384 nc=4096
+metric,param,median_ns,q1_ns,q3_ns,value,unit
+fma_chains,1,879000,873100,901850,9.54,GFLOP/s
+fma_chains,4,867800,863950,869050,38.67,GFLOP/s
+fma_chains,8,872500,870950,876250,76.92,GFLOP/s
+fma_chains,16,3211000,3184500,3257200,41.80,GFLOP/s
+fma_chains,24,3248800,3230400,3294800,61.97,GFLOP/s
+copy_bandwidth,256MiB,21440400,21244200,21829900,25.04,GB/s

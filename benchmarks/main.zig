@@ -1,0 +1,333 @@
+const std = @import("std");
+const builtin = @import("builtin");
+const tensr = @import("tensr");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const View = tensr.View;
+const Tensor = tensr.Tensor;
+const gemm = tensr.gemm;
+
+const W = gemm.vector_len;
+const V = @Vector(W, f64);
+
+const Stats = struct { median: f64, q1: f64, q3: f64 };
+
+fn nowNs(io: Io) f64 {
+    return @floatFromInt(Io.Clock.awake.now(io).nanoseconds);
+}
+
+fn measure(io: Io, ctx: anytype) Stats {
+    const min_sample_ns = 1e6;
+    ctx.run();
+    var t = nowNs(io);
+    ctx.run();
+    const single = nowNs(io) - t;
+    const inner: usize = if (min_sample_ns > single) @intFromFloat(@ceil(min_sample_ns / @max(single, 1))) else 1;
+    const count: usize = if (single * @as(f64, @floatFromInt(inner)) > 2.5e8) 7 else 21;
+    var samples: [21]f64 = undefined;
+    for (samples[0..count]) |*s| {
+        t = nowNs(io);
+        for (0..inner) |_| ctx.run();
+        s.* = (nowNs(io) - t) / @as(f64, @floatFromInt(inner));
+    }
+    const sorted = samples[0..count];
+    std.mem.sort(f64, sorted, {}, std.sort.asc(f64));
+    return .{ .median = sorted[count / 2], .q1 = sorted[count / 4], .q3 = sorted[(3 * count) / 4] };
+}
+
+const SYSTEM_POWER_STATUS = extern struct {
+    ac_line_status: u8,
+    battery_flag: u8,
+    battery_life_percent: u8,
+    system_status_flag: u8,
+    battery_life_time: u32,
+    battery_full_life_time: u32,
+};
+extern "kernel32" fn GetSystemPowerStatus(status: *SYSTEM_POWER_STATUS) callconv(.winapi) c_int;
+
+fn acStatus() []const u8 {
+    var s: SYSTEM_POWER_STATUS = undefined;
+    if (GetSystemPowerStatus(&s) == 0) return "unknown";
+    return switch (s.ac_line_status) {
+        0 => "battery",
+        1 => "AC",
+        else => "unknown",
+    };
+}
+
+fn commandOutput(arena: Allocator, io: Io, argv: []const []const u8) []const u8 {
+    const r = std.process.run(arena, io, .{ .argv = argv }) catch return "unknown";
+    return std.mem.trim(u8, r.stdout, " \r\n");
+}
+
+fn powerMode(arena: Allocator, io: Io) []const u8 {
+    const out = commandOutput(arena, io, &.{ "reg", "query", "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Power\\User\\PowerSchemes", "/v", "ActiveOverlayAcPowerScheme" });
+    if (std.mem.indexOf(u8, out, "ded574b5-45a0-4f42-8737-46345c09c238") != null) return "best performance";
+    if (std.mem.indexOf(u8, out, "961cc777-2547-4f9d-8174-7d86181b8a7a") != null) return "best power efficiency";
+    if (std.mem.indexOf(u8, out, "00000000-0000-0000-0000-000000000000") != null) return "balanced";
+    return "unknown";
+}
+
+fn createCsv(io: Io, arena: Allocator, suite: []const u8) !Io.File {
+    try Io.Dir.cwd().createDirPath(io, "benchmarks/results");
+    const path = try std.fmt.allocPrint(arena, "benchmarks/results/{s}-{s}.csv", .{ suite, builtin.cpu.model.name });
+    std.debug.print("writing {s}\n", .{path});
+    return Io.Dir.cwd().createFile(io, path, .{});
+}
+
+fn writeHeader(w: *Io.Writer, io: Io, arena: Allocator, peak: ?f64) !void {
+    const secs: u64 = @intCast(@divTrunc(Io.Clock.real.now(io).nanoseconds, std.time.ns_per_s));
+    const day = (std.time.epoch.EpochSeconds{ .secs = secs }).getEpochDay();
+    const yd = day.calculateYearDay();
+    const md = yd.calculateMonthDay();
+    const cfg = gemm.default_config;
+    try w.print("# date: {d}-{d:0>2}-{d:0>2}\n", .{ yd.year, md.month.numeric(), md.day_index + 1 });
+    try w.print("# zig: {s}\n# optimize: {s}\n# cpu: {s}\n# vector_len: {d}\n# threads: 1\n", .{ builtin.zig_version_string, @tagName(builtin.mode), builtin.cpu.model.name, W });
+    try w.print("# power_scheme: {s}\n", .{commandOutput(arena, io, &.{ "powercfg", "/getactivescheme" })});
+    try w.print("# power_mode: {s}\n# power_source: {s}\n", .{ powerMode(arena, io), acStatus() });
+    try w.print("# gemm_default: mr={d} nr={d} mc={d} kc={d} nc={d}\n", .{ cfg.mr, cfg.nr, cfg.mc, cfg.kc, cfg.nc });
+    if (peak) |p| try w.print("# fma_peak_gflops: {d:.2}\n", .{p});
+}
+
+fn FmaChains(comptime chains: usize) type {
+    return struct {
+        iters: usize,
+        pub fn run(self: @This()) void {
+            var acc: [chains]V = undefined;
+            inline for (0..chains) |i| acc[i] = @splat(@floatFromInt(i));
+            var x: V = @splat(0.999999);
+            var y: V = @splat(1e-6);
+            std.mem.doNotOptimizeAway(&x);
+            std.mem.doNotOptimizeAway(&y);
+            for (0..self.iters) |_| {
+                inline for (0..chains) |i| acc[i] = @mulAdd(V, acc[i], x, y);
+            }
+            var sum: V = @splat(0);
+            inline for (0..chains) |i| sum += acc[i];
+            std.mem.doNotOptimizeAway(sum);
+        }
+    };
+}
+
+const fma_iters = 1 << 20;
+
+// Best over chain counts: 16 chains spill on AVX2 (16 vector registers), and 4 suffice for 512-bit FMA.
+fn fmaPeak(io: Io) f64 {
+    var best: f64 = 0;
+    inline for (.{ 4, 8, 16 }) |chains| best = @max(best, fmaGflops(io, chains)[1]);
+    return best;
+}
+
+fn fmaGflops(io: Io, comptime chains: usize) struct { Stats, f64 } {
+    const s = measure(io, FmaChains(chains){ .iters = fma_iters });
+    const flops: f64 = 2 * W * chains * fma_iters;
+    return .{ s, flops / s.median };
+}
+
+const Copy = struct {
+    src: []const f64,
+    dst: []f64,
+    pub fn run(self: Copy) void {
+        @memcpy(self.dst, self.src);
+        std.mem.doNotOptimizeAway(self.dst.ptr);
+    }
+};
+
+const KernelFn = *const fn (View, View, View) error{ShapeMismatch}!void;
+
+const FnCase = struct {
+    f: KernelFn,
+    a: View,
+    b: View,
+    c: View,
+    pub fn run(self: FnCase) void {
+        self.f(self.a, self.b, self.c) catch unreachable;
+    }
+};
+
+fn PackedCase(comptime cfg: gemm.Config) type {
+    return struct {
+        ws: *const gemm.Packed(cfg).Workspace,
+        a: View,
+        b: View,
+        c: View,
+        pub fn run(self: @This()) void {
+            gemm.Packed(cfg).matmul(self.ws, self.a, self.b, self.c) catch unreachable;
+        }
+    };
+}
+
+const Problem = struct {
+    a: Tensor,
+    b: Tensor,
+    c: Tensor,
+    m: usize,
+    n: usize,
+    k: usize,
+
+    fn init(allocator: Allocator, rng: std.Random, m: usize, n: usize, k: usize) !Problem {
+        var a = try Tensor.init(allocator, &.{ m, k });
+        errdefer a.deinit(allocator);
+        var b = try Tensor.init(allocator, &.{ k, n });
+        errdefer b.deinit(allocator);
+        const c = try Tensor.zeros(allocator, &.{ m, n });
+        for (a.data) |*x| x.* = rng.float(f64) * 2 - 1;
+        for (b.data) |*x| x.* = rng.float(f64) * 2 - 1;
+        return .{ .a = a, .b = b, .c = c, .m = m, .n = n, .k = k };
+    }
+
+    fn deinit(self: *Problem, allocator: Allocator) void {
+        self.a.deinit(allocator);
+        self.b.deinit(allocator);
+        self.c.deinit(allocator);
+    }
+
+    fn gflops(self: Problem, s: Stats) f64 {
+        return 2 * @as(f64, @floatFromInt(self.m * self.n * self.k)) / s.median;
+    }
+};
+
+fn timePacked(io: Io, allocator: Allocator, comptime cfg: gemm.Config, p: Problem, a: View) !Stats {
+    var ws = try gemm.Packed(cfg).Workspace.init(allocator);
+    defer ws.deinit(allocator);
+    return measure(io, PackedCase(cfg){ .ws = &ws, .a = a, .b = p.b.view(), .c = p.c.view() });
+}
+
+fn roofline(io: Io, arena: Allocator, allocator: Allocator) !void {
+    const file = try createCsv(io, arena, "roofline");
+    defer file.close(io);
+    var buf: [4096]u8 = undefined;
+    var fw = file.writer(io, &buf);
+    const w = &fw.interface;
+    try writeHeader(w, io, arena, null);
+    try w.print("metric,param,median_ns,q1_ns,q3_ns,value,unit\n", .{});
+    inline for (.{ 1, 4, 8, 16, 24 }) |chains| {
+        const r = fmaGflops(io, chains);
+        try w.print("fma_chains,{d},{d:.0},{d:.0},{d:.0},{d:.2},GFLOP/s\n", .{ chains, r[0].median, r[0].q1, r[0].q3, r[1] });
+        std.debug.print("fma chains={d}: {d:.2} GFLOP/s\n", .{ chains, r[1] });
+    }
+    const len = (256 << 20) / @sizeOf(f64);
+    const src = try allocator.alloc(f64, len);
+    defer allocator.free(src);
+    const dst = try allocator.alloc(f64, len);
+    defer allocator.free(dst);
+    @memset(src, 1);
+    @memset(dst, 0);
+    const s = measure(io, Copy{ .src = src, .dst = dst });
+    const gbs = 2 * @as(f64, @floatFromInt(len * @sizeOf(f64))) / s.median;
+    try w.print("copy_bandwidth,256MiB,{d:.0},{d:.0},{d:.0},{d:.2},GB/s\n", .{ s.median, s.q1, s.q3, gbs });
+    std.debug.print("copy 256 MiB: {d:.2} GB/s (read+write)\n", .{gbs});
+    try w.flush();
+}
+
+fn matmulSuite(io: Io, arena: Allocator, allocator: Allocator, rng: std.Random) !void {
+    const peak = fmaPeak(io);
+    const file = try createCsv(io, arena, "matmul");
+    defer file.close(io);
+    var buf: [4096]u8 = undefined;
+    var fw = file.writer(io, &buf);
+    const w = &fw.interface;
+    try writeHeader(w, io, arena, peak);
+    try w.print("kernel,m,n,k,median_ns,q1_ns,q3_ns,gflops,pct_peak\n", .{});
+    const shapes = [_][3]usize{ .{ 64, 64, 64 }, .{ 128, 128, 128 }, .{ 256, 256, 256 }, .{ 512, 512, 512 }, .{ 1024, 1024, 1024 }, .{ 2048, 2048, 2048 }, .{ 4096, 256, 256 }, .{ 2048, 2048, 64 } };
+    const fns = [_]struct { []const u8, KernelFn }{ .{ "naive", tensr.ops.matmul }, .{ "ikj", gemm.matmulIkj }, .{ "blocked", gemm.matmulBlocked } };
+    for (shapes) |s| {
+        var p = try Problem.init(allocator, rng, s[0], s[1], s[2]);
+        defer p.deinit(allocator);
+        const big = s[0] * s[1] * s[2] > 1024 * 1024 * 1024;
+        for (fns) |f| {
+            if (big and !std.mem.eql(u8, f[0], "blocked")) continue;
+            const st = measure(io, FnCase{ .f = f[1], .a = p.a.view(), .b = p.b.view(), .c = p.c.view() });
+            try writeMatmulRow(w, f[0], p, st, peak);
+        }
+        const st = try timePacked(io, allocator, gemm.default_config, p, p.a.view());
+        try writeMatmulRow(w, "packed", p, st, peak);
+    }
+    try w.flush();
+}
+
+fn writeMatmulRow(w: *Io.Writer, name: []const u8, p: Problem, s: Stats, peak: f64) !void {
+    const g = p.gflops(s);
+    try w.print("{s},{d},{d},{d},{d:.0},{d:.0},{d:.0},{d:.3},{d:.1}\n", .{ name, p.m, p.n, p.k, s.median, s.q1, s.q3, g, 100 * g / peak });
+    std.debug.print("{s:>8} {d}x{d}x{d}: {d:.2} GFLOP/s ({d:.1}% of peak)\n", .{ name, p.m, p.n, p.k, g, 100 * g / peak });
+}
+
+fn cfgWith(mr: usize, nr: usize, mc_target: usize, kc: usize) gemm.Config {
+    return .{ .mr = mr, .nr = nr, .mc = @max(mr, (mc_target / mr) * mr), .kc = kc, .nc = (4096 / nr) * nr };
+}
+
+const tile_candidates = blk: {
+    const shapes: []const [2]usize = if (W >= 8) &.{ .{ 8, 24 }, .{ 12, 16 }, .{ 14, 16 } } else &.{ .{ 6, 8 }, .{ 4, 12 } };
+    var list: [shapes.len * 9]gemm.Config = undefined;
+    var i: usize = 0;
+    for (shapes) |s| {
+        for ([_]usize{ 128, 256, 384 }) |kc| {
+            for ([_]usize{ 96, 192, 384 }) |mc| {
+                list[i] = cfgWith(s[0], s[1], mc, kc);
+                i += 1;
+            }
+        }
+    }
+    break :blk list;
+};
+
+fn tilesSuite(io: Io, arena: Allocator, allocator: Allocator, rng: std.Random) !void {
+    const peak = fmaPeak(io);
+    const file = try createCsv(io, arena, "tiles");
+    defer file.close(io);
+    var buf: [4096]u8 = undefined;
+    var fw = file.writer(io, &buf);
+    const w = &fw.interface;
+    try writeHeader(w, io, arena, peak);
+    try w.print("mr,nr,mc,kc,nc,n,median_ns,q1_ns,q3_ns,gflops,pct_peak\n", .{});
+    var p = try Problem.init(allocator, rng, 1024, 1024, 1024);
+    defer p.deinit(allocator);
+    var best: f64 = 0;
+    var best_name: [64]u8 = undefined;
+    var best_len: usize = 0;
+    inline for (tile_candidates) |cfg| {
+        const s = try timePacked(io, allocator, cfg, p, p.a.view());
+        const g = p.gflops(s);
+        try w.print("{d},{d},{d},{d},{d},1024,{d:.0},{d:.0},{d:.0},{d:.3},{d:.1}\n", .{ cfg.mr, cfg.nr, cfg.mc, cfg.kc, cfg.nc, s.median, s.q1, s.q3, g, 100 * g / peak });
+        std.debug.print("mr={d} nr={d} mc={d} kc={d}: {d:.2} GFLOP/s\n", .{ cfg.mr, cfg.nr, cfg.mc, cfg.kc, g });
+        if (g > best) {
+            best = g;
+            best_len = (try std.fmt.bufPrint(&best_name, "mr={d} nr={d} mc={d} kc={d} nc={d}", .{ cfg.mr, cfg.nr, cfg.mc, cfg.kc, cfg.nc })).len;
+        }
+    }
+    try w.print("# best: {s} ({d:.2} GFLOP/s)\n", .{ best_name[0..best_len], best });
+    std.debug.print("best: {s}\n", .{best_name[0..best_len]});
+    try w.flush();
+}
+
+pub fn main(init: std.process.Init) !void {
+    if (builtin.mode != .fast) {
+        std.debug.print("benchmarks must be built with -Doptimize=ReleaseFast\n", .{});
+        std.process.exit(1);
+    }
+    const io = init.io;
+    const arena = init.arena.allocator();
+    const allocator = init.gpa;
+    const args = try init.minimal.args.toSlice(arena);
+    const suite = if (args.len > 1) args[1] else "";
+    var prng = std.Random.DefaultPrng.init(4);
+    const rng = prng.random();
+    const all = std.mem.eql(u8, suite, "all");
+    var ran = false;
+    if (all or std.mem.eql(u8, suite, "roofline")) {
+        try roofline(io, arena, allocator);
+        ran = true;
+    }
+    if (all or std.mem.eql(u8, suite, "matmul")) {
+        try matmulSuite(io, arena, allocator, rng);
+        ran = true;
+    }
+    if (all or std.mem.eql(u8, suite, "tiles")) {
+        try tilesSuite(io, arena, allocator, rng);
+        ran = true;
+    }
+    if (!ran) {
+        std.debug.print("usage: zig build bench -Doptimize=ReleaseFast -- roofline|matmul|tiles|all\n", .{});
+        std.process.exit(1);
+    }
+}

@@ -10,6 +10,7 @@ pub const linalg = @import("linalg.zig");
 pub const dual = @import("dual.zig");
 pub const Dual = dual.Dual;
 pub const mechanics = @import("mechanics.zig");
+pub const gemm = @import("gemm.zig");
 
 test {
     _ = tensor;
@@ -17,4 +18,5 @@ test {
     _ = linalg;
     _ = dual;
     _ = mechanics;
+    _ = gemm;
 }

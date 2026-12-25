@@ -2,7 +2,7 @@
 
 A CPU tensor engine written in Zig from first principles: strided tensor views, reference and SIMD/blocked/threaded kernels, numerical linear algebra, and forward-mode AD. Automatic Lagrangian dynamics serves as the validation demo. See [docs/spec.md](docs/spec.md) for scope and milestones.
 
-Status: Milestone 3 (dual numbers and Lagrangian dynamics) done. Milestone 4 (kernel engine) is next.
+Status: Milestone 4a (bench harness, roofline, matmul ladder) done: the packed GEMM reaches 73-83% of measured single-core FMA peak and is within noise of single-threaded OpenBLAS from 128³ up. See [docs/benchmarks.md](docs/benchmarks.md). Milestone 4b (SIMD elementwise, contraction) is next.
 
 ## Toolchain
 
@@ -18,6 +18,8 @@ zig build test
 zig build test -Doptimize=ReleaseSafe
 zig fmt --check .
 zig build demo -Doptimize=ReleaseSafe
+zig build bench -Doptimize=ReleaseFast -- roofline|matmul|tiles|all
+uv run --with numpy python benchmarks/numpy_matmul.py
 ```
 
 ## Contracts
@@ -35,6 +37,8 @@ zig build demo -Doptimize=ReleaseSafe
 - `Dual(T)` is forward-mode AD for `T = f64` or a nested `Dual`. `Dual(Dual(f64))` gives exact second derivatives. Constant exponents only for `pow`.
 - AD helpers (`gradient`, `jacobian`, `hessian`) take any value with `eval(self, comptime S: type, x: []const S) S` (Jacobian: `eval(self, comptime S, x, y: []S) void`) and write row-major results into caller slices.
 - A mechanical system is any value with `lagrangian(self, comptime S: type, q: []const S, qd: []const S) S`, with no explicit time dependence. `mechanics.accelerations` forms M = d2L/dqd2 and the mixed term d2L/dqd dq by nested duals (2n^2 Lagrangian evaluations), then solves M qdd = dL/dq - (d2L/dqd dq) qd. A singular mass matrix returns `Singular`.
+
+- `gemm.matmulIkj`, `gemm.matmulBlocked` and `gemm.Packed(cfg).matmul` share the `ops.matmul` contract (rank 2, any strides, `C = A·B`, no overlap) and match it within the dot-product bound `|C - C_ref| <= 2·k·eps·(|A|·|B|)` per element. `Packed` needs a caller-owned `Workspace` (`init(allocator)`/`deinit`), reusable across calls.
 
 ## Energy drift (RK4)
 
