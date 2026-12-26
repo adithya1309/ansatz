@@ -1,7 +1,9 @@
 import os
+import sys
 
+THREADS = int(sys.argv[1]) if len(sys.argv) > 1 else 1
 for var in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
-    os.environ[var] = "1"
+    os.environ[var] = str(THREADS)
 
 import datetime
 import pathlib
@@ -34,6 +36,15 @@ def measure(fn):
 
 
 def fma_peak():
+    if THREADS > 1:
+        path = RESULTS / "gemm_parallel-znver4.csv"
+        if not path.exists():
+            return None
+        for line in path.read_text().splitlines():
+            fields = line.split(",")
+            if fields[0] == "fma_peak" and int(fields[1]) == THREADS:
+                return float(fields[8])
+        return None
     path = RESULTS / "matmul-znver4.csv"
     if not path.exists():
         return None
@@ -53,12 +64,12 @@ def main():
         f"# numpy: {np.__version__}",
         f"# python: {platform.python_version()}",
         f"# blas: {blas.get('name')} {blas.get('version')}",
-        "# threads: 1",
+        f"# threads: {THREADS}",
         f"# power_scheme: {scheme}",
         f"# fma_peak_gflops: {peak}",
         "kernel,m,n,k,median_ns,q1_ns,q3_ns,gflops,pct_peak",
     ]
-    for m, n, k in SHAPES:
+    for m, n, k in SHAPES + ([(256, 4096, 256)] if THREADS > 1 else []):
         a = rng.uniform(-1, 1, (m, k))
         b = rng.uniform(-1, 1, (k, n))
         c = np.empty((m, n))
@@ -68,7 +79,8 @@ def main():
         lines.append(f"numpy,{m},{n},{k},{med:.0f},{q1:.0f},{q3:.0f},{gflops:.3f},{pct}")
         print(f"numpy {m}x{n}x{k}: {gflops:.2f} GFLOP/s")
     RESULTS.mkdir(exist_ok=True)
-    (RESULTS / "matmul-numpy.csv").write_text("\n".join(lines) + "\n", newline="\n")
+    name = "matmul-numpy.csv" if THREADS == 1 else f"matmul-numpy-t{THREADS}.csv"
+    (RESULTS / name).write_text("\n".join(lines) + "\n", newline="\n")
 
 
 if __name__ == "__main__":

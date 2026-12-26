@@ -3,6 +3,7 @@ const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const tensor = @import("tensor.zig");
 const View = tensor.View;
+const Pool = @import("pool.zig").Pool;
 
 pub const vector_len = std.simd.suggestVectorLength(f64) orelse 1;
 const V = @Vector(vector_len, f64);
@@ -73,6 +74,16 @@ pub const default_config: Config = if (vector_len >= 8)
 else
     .{ .mr = 6, .nr = 8, .mc = 96, .kc = 384, .nc = 4096 };
 
+// mc = 192 had the best worst case under threading (docs/benchmarks.md, Q3). kc must match default_config for bitwise-equal results.
+pub const parallel_config: Config = blk: {
+    var c = default_config;
+    c.mc = 192;
+    break :blk c;
+};
+
+// Below about 32K flops per worker, threading costs more than it saves (docs/benchmarks.md, Q5).
+const gemm_grain_flops = 32 * 1024;
+
 pub fn Packed(comptime cfg: Config) type {
     comptime assert(cfg.nr % vector_len == 0 and cfg.mc % cfg.mr == 0 and cfg.nc % cfg.nr == 0);
     const mr = cfg.mr;
@@ -86,10 +97,19 @@ pub fn Packed(comptime cfg: Config) type {
             a: []f64,
             b: []f64,
 
-            pub fn init(allocator: Allocator) Allocator.Error!Workspace {
-                const a = try allocator.alloc(f64, cfg.mc * cfg.kc);
+            pub fn init(allocator: Allocator, threads: usize) Allocator.Error!Workspace {
+                assert(threads >= 1);
+                const a = try allocator.alloc(f64, threads * cfg.mc * cfg.kc);
                 errdefer allocator.free(a);
                 return .{ .a = a, .b = try allocator.alloc(f64, cfg.kc * cfg.nc) };
+            }
+
+            fn slots(self: *const Workspace) usize {
+                return self.a.len / (cfg.mc * cfg.kc);
+            }
+
+            fn slot(self: *const Workspace, i: usize) []f64 {
+                return self.a[i * cfg.mc * cfg.kc ..][0 .. cfg.mc * cfg.kc];
             }
 
             pub fn deinit(self: *Workspace, allocator: Allocator) void {
@@ -161,12 +181,34 @@ pub fn Packed(comptime cfg: Config) type {
             }
         }
 
+        inline fn microTiles(as_block: []const f64, b_panel: []const f64, c: View, ic: usize, jc: usize, mcur: usize, kcur: usize, ncur: usize) void {
+            var jr: usize = 0;
+            while (jr < ncur) : (jr += nr) {
+                var ir: usize = 0;
+                while (ir < mcur) : (ir += mr) {
+                    const rows: usize = @min(mr, mcur - ir);
+                    const cols: usize = @min(nr, ncur - jr);
+                    const as = as_block[(ir / mr) * kcur * mr ..];
+                    const bs = b_panel[(jr / nr) * kcur * nr ..];
+                    const vecs = (cols + vector_len - 1) / vector_len;
+                    switch (rows) {
+                        inline 1...mr => |r| switch (vecs) {
+                            inline 1...nv => |v| kernel(r, v, kcur, as, bs, c, ic + ir, jc + jr, cols),
+                            else => unreachable,
+                        },
+                        else => unreachable,
+                    }
+                }
+            }
+        }
+
         pub fn matmul(ws: *const Workspace, a: View, b: View, c: View) error{ShapeMismatch}!void {
             try checkShapes(a, b, c);
             const m = a.shape[0];
             const k = a.shape[1];
             const n = b.shape[1];
             zero(c);
+            const as_block = ws.slot(0);
 
             var jc: usize = 0;
             while (jc < n) : (jc += cfg.nc) {
@@ -178,26 +220,70 @@ pub fn Packed(comptime cfg: Config) type {
                     var ic: usize = 0;
                     while (ic < m) : (ic += cfg.mc) {
                         const mcur = @min(cfg.mc, m - ic);
-                        packA(ws.a, a, ic, pc, mcur, kcur);
-                        var jr: usize = 0;
-                        while (jr < ncur) : (jr += nr) {
-                            var ir: usize = 0;
-                            while (ir < mcur) : (ir += mr) {
-                                const rows: usize = @min(mr, mcur - ir);
-                                const cols: usize = @min(nr, ncur - jr);
-                                const as = ws.a[(ir / mr) * kcur * mr ..];
-                                const bs = ws.b[(jr / nr) * kcur * nr ..];
-                                const vecs = (cols + vector_len - 1) / vector_len;
-                                switch (rows) {
-                                    inline 1...mr => |r| switch (vecs) {
-                                        inline 1...nv => |v| kernel(r, v, kcur, as, bs, c, ic + ir, jc + jr, cols),
-                                        else => unreachable,
-                                    },
-                                    else => unreachable,
-                                }
-                            }
-                        }
+                        packA(as_block, a, ic, pc, mcur, kcur);
+                        microTiles(as_block, ws.b, c, ic, jc, mcur, kcur, ncur);
                     }
+                }
+            }
+        }
+
+        const Block = struct {
+            ws: *const Workspace,
+            a: View,
+            b: View,
+            c: View,
+            m: usize,
+            jc: usize,
+            pc: usize,
+            ncur: usize,
+            kcur: usize,
+
+            fn part(len: usize, i: usize, w: usize) [2]usize {
+                return .{ len * i / w, len * (i + 1) / w };
+            }
+
+            fn packBRange(blk: Block, i: usize, w: usize) void {
+                const s = part((blk.ncur + nr - 1) / nr, i, w);
+                if (s[0] == s[1]) return;
+                packB(blk.ws.b[s[0] * blk.kcur * nr ..], blk.b, blk.pc, blk.jc + s[0] * nr, blk.kcur, @min(blk.ncur, s[1] * nr) - s[0] * nr);
+            }
+
+            fn rows(blk: Block, i: usize, w: usize) void {
+                const t = part((blk.m + mr - 1) / mr, i, w);
+                const row_lo = t[0] * mr;
+                const row_hi = @min(blk.m, t[1] * mr);
+                if (row_lo == row_hi) return;
+                if (blk.pc == 0) {
+                    const own = blk.c.slice(0, row_lo, row_hi, 1) catch unreachable;
+                    zero(own.slice(1, blk.jc, blk.jc + blk.ncur, 1) catch unreachable);
+                }
+                const as_block = blk.ws.slot(i);
+                var ic = row_lo;
+                while (ic < row_hi) : (ic += cfg.mc) {
+                    const mcur = @min(cfg.mc, row_hi - ic);
+                    packA(as_block, blk.a, ic, blk.pc, mcur, blk.kcur);
+                    microTiles(as_block, blk.ws.b, blk.c, ic, blk.jc, mcur, blk.kcur, blk.ncur);
+                }
+            }
+        };
+
+        pub fn matmulParallel(pool: *Pool, ws: *const Workspace, a: View, b: View, c: View) error{ShapeMismatch}!void {
+            try checkShapes(a, b, c);
+            const m = a.shape[0];
+            const k = a.shape[1];
+            const n = b.shape[1];
+            const workers = @min(pool.size(), (m + mr - 1) / mr, 2 * m * n * k / gemm_grain_flops);
+            if (workers <= 1) return matmul(ws, a, b, c);
+            assert(ws.slots() >= workers);
+
+            var jc: usize = 0;
+            while (jc < n) : (jc += cfg.nc) {
+                const ncur = @min(cfg.nc, n - jc);
+                var pc: usize = 0;
+                while (pc < k) : (pc += cfg.kc) {
+                    const blk: Block = .{ .ws = ws, .a = a, .b = b, .c = c, .m = m, .jc = jc, .pc = pc, .ncur = ncur, .kcur = @min(cfg.kc, k - pc) };
+                    pool.run(workers, blk, Block.packBRange);
+                    pool.run(workers, blk, Block.rows);
                 }
             }
         }
@@ -245,7 +331,7 @@ const configs = .{ tiny, default_config };
 
 fn runPacked(comptime cfg: Config, a: View, b: View, c: View) !void {
     const P = Packed(cfg);
-    var ws = try P.Workspace.init(testing.allocator);
+    var ws = try P.Workspace.init(testing.allocator, 1);
     defer ws.deinit(testing.allocator);
     try P.matmul(&ws, a, b, c);
 }
@@ -331,8 +417,82 @@ test "mismatched shapes are rejected" {
     try testing.expectError(error.ShapeMismatch, runPacked(default_config, a.view(), a.view(), c.view()));
 }
 
+fn expectBitwiseEqual(c: View, expected: []const f64) !void {
+    for (0..c.shape[0]) |i| {
+        for (0..c.shape[1]) |j| {
+            const got: u64 = @bitCast(c.data[c.offset + i * c.strides[0] + j * c.strides[1]]);
+            try testing.expectEqual(@as(u64, @bitCast(expected[i * c.shape[1] + j])), got);
+        }
+    }
+}
+
+test "parallel matmul is bitwise equal to serial for every pool size" {
+    var prng = std.Random.DefaultPrng.init(43);
+    const rng = prng.random();
+    const shapes = [_][3]usize{ .{ 97, 61, 83 }, .{ 61, 29, 130 }, .{ 200, 17, 33 }, .{ 20, 300, 300 }, .{ 130, 3, 9 }, .{ 6, 0, 5 }, .{ 1, 1, 1 } };
+    for ([_]usize{ 1, 2, 3, 8, 16, 40 }) |size| {
+        const pool = try Pool.init(testing.allocator, testing.io, size);
+        defer pool.deinit(testing.allocator);
+        for (shapes) |s| {
+            var a = try randomTensor(testing.allocator, rng, &.{ s[0], s[1] });
+            defer a.deinit(testing.allocator);
+            var b = try randomTensor(testing.allocator, rng, &.{ s[1], s[2] });
+            defer b.deinit(testing.allocator);
+            var serial = try Tensor.init(testing.allocator, &.{ s[0], s[2] });
+            defer serial.deinit(testing.allocator);
+            var c = try Tensor.init(testing.allocator, &.{ s[0], s[2] });
+            defer c.deinit(testing.allocator);
+            inline for (.{ .{ tiny, tiny }, .{ default_config, parallel_config } }) |pair| {
+                var ws_serial = try Packed(pair[0]).Workspace.init(testing.allocator, 1);
+                defer ws_serial.deinit(testing.allocator);
+                var ws = try Packed(pair[1]).Workspace.init(testing.allocator, size);
+                defer ws.deinit(testing.allocator);
+                try Packed(pair[0]).matmul(&ws_serial, a.view(), b.view(), serial.view());
+                @memset(c.data, std.math.nan(f64));
+
+                try Packed(pair[1]).matmulParallel(pool, &ws, a.view(), b.view(), c.view());
+
+                try expectBitwiseEqual(c.view(), serial.data);
+            }
+        }
+    }
+}
+
+test "parallel matmul on strided views matches serial and leaves the border untouched" {
+    var prng = std.Random.DefaultPrng.init(44);
+    const rng = prng.random();
+    var at = try randomTensor(testing.allocator, rng, &.{ 230, 37 });
+    defer at.deinit(testing.allocator);
+    var bw = try randomTensor(testing.allocator, rng, &.{ 230, 58 });
+    defer bw.deinit(testing.allocator);
+    var cw = try Tensor.full(testing.allocator, &.{ 37, 40 }, 7);
+    defer cw.deinit(testing.allocator);
+    var serial = try Tensor.init(testing.allocator, &.{ 37, 29 });
+    defer serial.deinit(testing.allocator);
+    const a = try at.view().transpose();
+    const b = try bw.view().slice(1, 1, 58, 2);
+    const c = try cw.view().slice(1, 5, 34, 1);
+    const pool = try Pool.init(testing.allocator, testing.io, 5);
+    defer pool.deinit(testing.allocator);
+    var ws_serial = try Packed(tiny).Workspace.init(testing.allocator, 1);
+    defer ws_serial.deinit(testing.allocator);
+    var ws = try Packed(tiny).Workspace.init(testing.allocator, 5);
+    defer ws.deinit(testing.allocator);
+    try Packed(tiny).matmul(&ws_serial, a, b, serial.view());
+
+    try Packed(tiny).matmulParallel(pool, &ws, a, b, c);
+
+    try expectBitwiseEqual(c, serial.data);
+    try expectMatchesReference(a, b, c);
+    for (0..37) |i| {
+        for (0..40) |j| {
+            if (j < 5 or j >= 34) try testing.expectEqual(7, cw.data[i * 40 + j]);
+        }
+    }
+}
+
 fn allocatingWorkspace(allocator: Allocator) !void {
-    var ws = try Packed(default_config).Workspace.init(allocator);
+    var ws = try Packed(default_config).Workspace.init(allocator, 3);
     ws.deinit(allocator);
 }
 

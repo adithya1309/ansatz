@@ -1191,7 +1191,7 @@ test "tensordot matches a naive contraction" {
         .{ empty.view(), &.{1}, m59.view(), &.{0} },
     };
 
-    var ws = try ContractWorkspace.init(testing.allocator);
+    var ws = try ContractWorkspace.init(testing.allocator, 1);
     defer ws.deinit(testing.allocator);
 
     for (cases) |c| {
@@ -1210,7 +1210,7 @@ test "tensordot rejects bad axes and shapes" {
     var big = try Tensor.zeros(testing.allocator, &.{ 1, 1, 1, 1, 1 });
     defer big.deinit(testing.allocator);
     const al = testing.allocator;
-    var ws = try ContractWorkspace.init(al);
+    var ws = try ContractWorkspace.init(al, 1);
     defer ws.deinit(al);
 
     try testing.expectError(error.ShapeMismatch, tensordot(al, &ws, a.view(), &.{1}, b.view(), &.{}));
@@ -1225,7 +1225,7 @@ fn allocatingContraction(allocator: Allocator) !void {
     defer base.deinit(allocator);
     var b = try Tensor.zeros(allocator, &.{ 5, 3 });
     defer b.deinit(allocator);
-    var ws = try ContractWorkspace.init(allocator);
+    var ws = try ContractWorkspace.init(allocator, 1);
     defer ws.deinit(allocator);
     var c = try tensordot(allocator, &ws, try base.view().permute(&.{ 1, 0, 2 }), &.{2}, b.view(), &.{0});
     defer c.deinit(allocator);

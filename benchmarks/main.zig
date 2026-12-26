@@ -188,7 +188,7 @@ const Problem = struct {
 };
 
 fn timePacked(io: Io, allocator: Allocator, comptime cfg: gemm.Config, p: Problem, a: View) !Stats {
-    var ws = try gemm.Packed(cfg).Workspace.init(allocator);
+    var ws = try gemm.Packed(cfg).Workspace.init(allocator, 1);
     defer ws.deinit(allocator);
     return measure(io, PackedCase(cfg){ .ws = &ws, .a = a, .b = p.b.view(), .c = p.c.view() });
 }
@@ -456,7 +456,7 @@ fn contractSuite(io: Io, arena: Allocator, allocator: Allocator, rng: std.Random
     const w = &fw.interface;
     try writeHeader(w, io, arena, peak);
     try w.print("kernel,shape,median_ns,q1_ns,q3_ns,gflops,pct_peak\n", .{});
-    var ws = try ops.ContractWorkspace.init(allocator);
+    var ws = try ops.ContractWorkspace.init(allocator, 1);
     defer ws.deinit(allocator);
 
     for ([_]usize{ 64, 256, 512, 1024 }) |n| {
@@ -602,6 +602,73 @@ fn parallelSuite(io: Io, arena: Allocator, allocator: Allocator, rng: std.Random
     try w.flush();
 }
 
+fn ParFma(comptime chains: usize) type {
+    return struct {
+        pool: *Pool,
+        fn chunk(_: @This(), _: usize, _: usize) void {
+            FmaChains(chains).run(.{ .iters = fma_iters });
+        }
+        pub fn run(self: @This()) void {
+            self.pool.run(self.pool.size(), self, chunk);
+        }
+    };
+}
+
+fn parallelFmaPeak(io: Io, pool: *Pool) f64 {
+    var best: f64 = 0;
+    inline for (.{ 4, 8, 16 }) |chains| {
+        const s = measure(io, ParFma(chains){ .pool = pool });
+        best = @max(best, @as(f64, @floatFromInt(pool.size() * 2 * W * chains * fma_iters)) / s.median);
+    }
+    return best;
+}
+
+const ParMatmul = struct {
+    pool: *Pool,
+    ws: *const gemm.Packed(gemm.parallel_config).Workspace,
+    a: View,
+    b: View,
+    c: View,
+    pub fn run(self: ParMatmul) void {
+        gemm.Packed(gemm.parallel_config).matmulParallel(self.pool, self.ws, self.a, self.b, self.c) catch unreachable;
+    }
+};
+
+fn gemmParallelSuite(io: Io, arena: Allocator, allocator: Allocator, rng: std.Random) !void {
+    const file = try createCsv(io, arena, "gemm_parallel");
+    defer file.close(io);
+    var buf: [4096]u8 = undefined;
+    var fw = file.writer(io, &buf);
+    const w = &fw.interface;
+    try writeHeader(w, io, arena, null);
+    const pc = gemm.parallel_config;
+    var masks_buf: [64]usize = undefined;
+    try w.print("# gemm_parallel: mr={d} nr={d} mc={d} kc={d} nc={d}\n# logical_cpus: {d}\n# core_masks:", .{ pc.mr, pc.nr, pc.mc, pc.kc, pc.nc, try std.Thread.getCpuCount() });
+    for (tensr.pool.coreMasks(&masks_buf)) |m| try w.print(" 0x{x}", .{m});
+    try w.print("\n# threads column overrides the threads header; pct_peak is against fma_peak measured on the same thread count\n", .{});
+    try w.print("kernel,threads,m,n,k,median_ns,q1_ns,q3_ns,gflops,pct_peak\n", .{});
+    const shapes = [_][3]usize{ .{ 256, 256, 256 }, .{ 512, 512, 512 }, .{ 1024, 1024, 1024 }, .{ 2048, 2048, 2048 }, .{ 4096, 256, 256 }, .{ 2048, 2048, 64 }, .{ 256, 4096, 256 } };
+    var problems: [shapes.len]Problem = undefined;
+    for (&problems, shapes) |*p, sh| p.* = try Problem.init(allocator, rng, sh[0], sh[1], sh[2]);
+    defer for (&problems) |*p| p.deinit(allocator);
+    for ([_]usize{ 1, 2, 4, 6, 8, 10, 12, 14, 15, 16 }) |t| {
+        const pool = try Pool.init(allocator, io, t);
+        defer pool.deinit(allocator);
+        var ws = try gemm.Packed(pc).Workspace.init(allocator, t);
+        defer ws.deinit(allocator);
+        const peak = parallelFmaPeak(io, pool);
+        try w.print("fma_peak,{d},0,0,0,0,0,0,{d:.3},100.0\n", .{ t, peak });
+        std.debug.print("t={d:<2} fma peak {d:.1} GFLOP/s\n", .{ t, peak });
+        for (problems) |p| {
+            const s = measure(io, ParMatmul{ .pool = pool, .ws = &ws, .a = p.a.view(), .b = p.b.view(), .c = p.c.view() });
+            const g = p.gflops(s);
+            try w.print("matmul,{d},{d},{d},{d},{d:.0},{d:.0},{d:.0},{d:.3},{d:.1}\n", .{ t, p.m, p.n, p.k, s.median, s.q1, s.q3, g, 100 * g / peak });
+            std.debug.print("t={d:<2} {d}x{d}x{d}: {d:.1} GFLOP/s ({d:.1}%)\n", .{ t, p.m, p.n, p.k, g, 100 * g / peak });
+        }
+    }
+    try w.flush();
+}
+
 pub fn main(init: std.process.Init) !void {
     if (builtin.mode != .fast) {
         std.debug.print("benchmarks must be built with -Doptimize=ReleaseFast\n", .{});
@@ -636,12 +703,16 @@ pub fn main(init: std.process.Init) !void {
         try contractSuite(io, arena, allocator, rng);
         ran = true;
     }
+    if (all or std.mem.eql(u8, suite, "gemm_parallel")) {
+        try gemmParallelSuite(io, arena, allocator, rng);
+        ran = true;
+    }
     if (all or std.mem.eql(u8, suite, "parallel")) {
         try parallelSuite(io, arena, allocator, rng);
         ran = true;
     }
     if (!ran) {
-        std.debug.print("usage: zig build bench -Doptimize=ReleaseFast -- roofline|matmul|tiles|elementwise|contract|parallel|all\n", .{});
+        std.debug.print("usage: zig build bench -Doptimize=ReleaseFast -- roofline|matmul|tiles|elementwise|contract|parallel|gemm_parallel|all\n", .{});
         std.process.exit(1);
     }
 }

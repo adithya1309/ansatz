@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -6,6 +7,26 @@ const Atomic = std.atomic.Value;
 
 // Pause iterations before a futex sleep: 1000 collapsed at 12+ threads, 3000 held (docs/benchmarks.md, P6).
 const spin_iters = 3000;
+
+const is_windows = builtin.os.tag == .windows;
+const windows = std.os.windows;
+const ProcessorInfo = extern struct { processor_mask: usize, relationship: u32, reserved: [5]u32 };
+extern "kernel32" fn GetLogicalProcessorInformation(buffer: [*]ProcessorInfo, length: *u32) callconv(.winapi) c_int;
+extern "kernel32" fn SetThreadAffinityMask(thread: windows.HANDLE, mask: usize) callconv(.winapi) usize;
+
+pub fn coreMasks(buf: *[64]usize) []usize {
+    if (!is_windows) return buf[0..0];
+    var info: [256]ProcessorInfo = undefined;
+    var len: u32 = @sizeOf(@TypeOf(info));
+    if (GetLogicalProcessorInformation(&info, &len) == 0) return buf[0..0];
+    var n: usize = 0;
+    for (info[0 .. len / @sizeOf(ProcessorInfo)]) |e| {
+        if (e.relationship != 0 or n == buf.len) continue;
+        buf[n] = e.processor_mask;
+        n += 1;
+    }
+    return buf[0..n];
+}
 
 pub const Pool = struct {
     const Self = @This();
@@ -22,6 +43,8 @@ pub const Pool = struct {
     job_fn: JobFn = undefined,
     job_ctx: *const anyopaque = undefined,
     job_workers: usize = 0,
+    masks: []usize = &.{},
+    main_prev_mask: usize = 0,
 
     pub fn init(allocator: Allocator, io: Io, count: usize) (Allocator.Error || std.Thread.SpawnError)!*Self {
         assert(count >= 1 and count <= std.math.maxInt(u32));
@@ -34,6 +57,18 @@ pub const Pool = struct {
         errdefer allocator.free(threads);
         @memset(slots, .{});
         self.* = .{ .io = io, .count = count, .threads = threads, .slots = slots };
+        // One thread per physical core when the pool fits; above that the OS schedules (docs/benchmarks.md, Q4).
+        var core_buf: [64]usize = undefined;
+        const cores = coreMasks(&core_buf);
+        if (is_windows and count <= cores.len) {
+            self.masks = try allocator.alloc(usize, count);
+            for (self.masks, cores[0..count]) |*m, core| m.* = core & (~core +% 1);
+            self.main_prev_mask = SetThreadAffinityMask(windows.GetCurrentThread(), self.masks[0]);
+        }
+        errdefer if (is_windows and self.masks.len > 0) {
+            if (self.main_prev_mask != 0) _ = SetThreadAffinityMask(windows.GetCurrentThread(), self.main_prev_mask);
+            allocator.free(self.masks);
+        };
         var spawned: usize = 0;
         errdefer self.stop(spawned);
         while (spawned < spawn_count) : (spawned += 1) {
@@ -44,6 +79,10 @@ pub const Pool = struct {
 
     pub fn deinit(self: *Self, allocator: Allocator) void {
         self.stop(self.threads.len);
+        if (is_windows and self.masks.len > 0) {
+            if (self.main_prev_mask != 0) _ = SetThreadAffinityMask(windows.GetCurrentThread(), self.main_prev_mask);
+            allocator.free(self.masks);
+        }
         allocator.free(self.threads);
         allocator.free(self.slots);
         allocator.destroy(self);
@@ -91,6 +130,7 @@ pub const Pool = struct {
     }
 
     fn worker(self: *Self, index: usize) void {
+        if (is_windows and self.masks.len > 0) _ = SetThreadAffinityMask(windows.GetCurrentThread(), self.masks[index]);
         const slot = &self.slots[index - 1];
         var seen: u32 = 0;
         while (true) {
@@ -166,4 +206,17 @@ fn initPool(allocator: Allocator) !void {
 
 test "allocation failure in Pool.init leaks nothing" {
     try testing.checkAllAllocationFailures(testing.allocator, initPool, .{});
+}
+
+test "pools that fit on the physical cores pin one thread per core and restore the caller" {
+    var buf: [64]usize = undefined;
+    const cores = coreMasks(&buf);
+    const pool = try Pool.init(testing.allocator, testing.io, @max(1, cores.len));
+
+    try expectEachIndexOnce(pool, pool.size(), 50);
+    for (pool.masks, 0..) |m, i| {
+        try testing.expectEqual(1, @popCount(m));
+        try testing.expect(m & cores[i] != 0);
+    }
+    pool.deinit(testing.allocator);
 }

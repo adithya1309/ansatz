@@ -299,3 +299,66 @@ Round 1 (`ablations5a-{znver4,x86_64_v3}-run{1,2}.csv`) ran at 16 threads with g
 Grain vs serial (`ablations5a-grain-*`, worst case): add at 3·10⁴ is 266 vs 103 GB/s and sum at 3·10⁴ is 138 vs 122. At 10⁴ parallel ties or loses, which is why the cutoff sits near 8k-16k elements.
 
 **Known issue: sporadic stalls.** In every 15-thread sweep, about one run in four of a case slows down 2-30× for the whole measurement, and it hits random variants. For example, add at 2·10⁴ with grain 1024 measured 12 GB/s in one run and 264-304 in the other three. The cause is not diagnosed; preemption of a worker by another process is the leading guess, and the 5b pinning ablation is the next test of it. The worst-case rule is sensitive to these stalls, which is why the close margins above are marked within noise.
+
+# Milestone 5b: parallel GEMM, thread pinning, 1-16 thread scaling
+
+`Packed(cfg).matmulParallel(pool, ws, a, b, c)` keeps the serial loop order. For each (jc, pc) block, one pool run packs the shared B panel in parallel slices. A second run then gives each worker a contiguous range of C rows: the worker zeroes its rows on the first k-block, packs its own A block into its workspace slot and runs the micro-kernel. Every C element gets the same FMA chain over the same k-blocks as in serial, so results are bitwise equal to serial for every pool size (tested at 1, 2, 3, 8, 16 and 40 threads). `gemm.parallel_config` is the default config with `mc = 192`.
+
+## Scaling (`gemm_parallel-*.csv`, `matmul-numpy-t{8,15,16}.csv`)
+
+GFLOP/s on the AVX-512 build, with % of the FMA peak measured on the same thread count. `*` marks IQR/median above 0.25. Pools of up to 8 threads are pinned one per physical core; larger pools are not (Q4). Thread count 1 runs the serial path with `parallel_config`'s `mc = 192` (see the caveat below).
+
+| Threads | 1 | 2 | 4 | 6 | 8 | 10 | 12 | 14 | 15 | 16 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| FMA peak | 78 | 157 | 306 | 445 | 591 | 378 | 444 | 508 | 529 | 568 |
+| 256³ | 60 | 118 | 215 | 267 | 364 | 239 | 279 | 312 | 282 | 361 |
+| 512³ | 58 | 108 | 229 | 304 | 424 (72%) | 264 | 291 | 343 | 368 | 425 (75%) |
+| 1024³ | 53 | 107 | 209 | 286 | 395 (67%) | 271 | 331 | 367 | 372 | 413 (73%) |
+| 2048³ | 58 | 112 | 213 | 294 | 365 (62%) | 297 | 334 | 368 | 369 | 368 (65%) |
+| 4096×256×256 | 50 | 117 | 200 | 316 | 352 | 286 | 328 | 357 | 351 | 314 |
+| 256×4096×256 | 42 | 90 | 160 | 216 | 282 | 219 | 253 | 261 | 213 | 285* |
+| 2048×2048×64 | 36 | 76 | 115 | 151 | 157 | 160 | 176 | 169 | 144 | 147 |
+
+- **The FMA peak shows the SMT structure.** 8 threads pinned one per core reach 591 GFLOP/s (7.6× one core). 16 threads reach 568: two SMT threads share one core's FMA units, so SMT adds nothing to FMA-bound code. From 10 to 15 threads the peak drops (378 at 10), because work is split evenly and the threads that share a core finish last. For example, 10 threads on 8 cores put two threads on 2 cores, so the job takes twice as long, about 5 cores' worth (390).
+- **GEMM follows the same curve.** It is best at 8 or 16 threads: 1024³ 395 vs 413, 512³ 424 vs 425 (7.3× the serial 58). The SMT step from 8 to 16 adds 0-5% on cubes and loses on two skewed shapes. Thread counts from 10 to 14 are slower than 8. A pool of 8 threads, one per physical core, matched or beat every larger pool on cubes.
+- **2048³ levels off at 365-369 GFLOP/s** (62-70% of peak) from 8 threads on. I have not profiled where the rest goes.
+- **2048×2048×64 scales worst** (36 to 157-176, 26-42% of peak). With k = 64 there is only one k-block, so each call's packing and C zeroing make up a large share of the work.
+- **The AVX2 build** reaches 350 at 1024³ and 294 at 2048³ on 8 threads (`gemm_parallel-x86_64_v3.csv`).
+
+Against NumPy (OpenBLAS 0.3.34) at the same thread count, GFLOP/s. One run each per thread count and build, so differences under about 10% are noise:
+
+| Shape | tensr, 8 threads | NumPy, 8 | tensr, 16 | NumPy, 16 |
+|---|---|---|---|---|
+| 256³ | 364 | 227 | 361 | 205 |
+| 512³ | 424 | 432 | 425 | 399 |
+| 1024³ | 395 | 377 | 413 | 391 |
+| 2048³ | 365 | 272 | 368 | 362 |
+| 4096×256×256 | 352 | 322 | 314 | 308 |
+| 256×4096×256 | 282 | 363 | 285 | 279 |
+| 2048×2048×64 | 157 | 201 | 147 | 175 |
+
+tensr matches or beats OpenBLAS on cubes, and leads by 34-60% at 256³ and at 2048³ on 8 threads. OpenBLAS is ahead on the short-wide and k = 64 shapes.
+
+**Caveat:** `matmulParallel` on a 1-thread pool runs the serial path with `mc = 192`. That is slower than `default_config`'s `mc = 384` on the skewed shapes (4096×256×256: 47-50 vs 56-64 GFLOP/s), because Q3 only measured 8 and 15 threads. With no pool, call `Packed(default_config).matmul`.
+
+## Ablations (`ablations5b-*.csv`)
+
+Same rule as 5a: faster worst case over 2 runs × 2 builds, compared by the geometric mean of worst-case/best ratios, with "within noise" flagged. Every variant passed the bitwise tests first. Rounds ran in order, and each later round re-measured the earlier winner as its baseline.
+
+| # | Decision | Options | Worst-case geomean (examples) | Kept |
+|---|---|---|---|---|
+| Q0 | Serial `matmul` after the refactor | new (workspace slot, shared micro-tile loop) / `dd250a5` | Session 1 (`-q0-*`): 0.975 vs 0.947. Closing check (`-final-*`): 0.961 vs 0.979. Inside the new code (`-q0b`), the micro-tile loop as `inline fn` vs a call: 0.978 vs 0.969 | new, with `inline fn microTiles` (within noise in both directions; the slot API is needed for threading) |
+| Q1 | Compute split | C row ranges / jr column ranges over a shared A pack / 2-D grid | 0.962 / 0.846 / 0.931. 4096×256×256 at 15 threads: 309 / 204 / 233. Columns win only at k = 64 | row ranges |
+| Q2 | B packing | parallel slices / one thread | 1.00 vs 0.83. 256×4096×256: 224 vs 122 | parallel |
+| Q3 | `mc` under threading | 96 / 192 / 384 | 0.981 / 0.990 / 0.960 | 192 (within noise: at 15 threads most workers get fewer rows than `mc`, so the variants run the same code) |
+| Q4 | Pinning | physical cores first / sequential CPUs / OS / ideal-processor hint / hybrid (physical-first if the pool fits on the physical cores, else OS) | Two rounds of 5 interleaved repetitions (`-round3`, `-round3b`), pooled: hybrid 0.680, OS 0.679, sequential 0.674, physical-first 0.624. GEMM only: hybrid 0.963, OS 0.960, sequential 0.612, physical-first 0.540. Elementwise at 15-16 threads: hard pinning 0.78 vs OS 0.40 | hybrid (within noise of OS and sequential; see below) |
+| Q5 | Worker count | grain in flops per worker / all workers / serial | 64³-512³ (`-round4`): all workers 0.871, every grain from 1M to 16M flops 0.37-0.63 (they go serial too early). 16³-64³ (`-round4b`): 32K 0.919, 16K 0.918, 64K 0.918, all workers 0.774 (16³: 8 vs 17 GFLOP/s) | 32K flops (within noise of 16K and 64K, and equal to all workers from about 100³ up) |
+| Q6 | Zeroing C | per worker on its own rows / serial up front | 0.995 vs 0.954. 512³ at 15 threads: 218 vs 189 | per worker |
+| Q7 | Row assignment | one contiguous range per worker / `mc` blocks round-robin | 1.00 vs 0.60. 1000³ at 15 threads: 260 vs 103 (round-robin leaves workers idle when there are few `mc` blocks) | contiguous |
+
+**Q4 in detail.** Random stalls (a measurement below half the best for its case) hit every variant in about 12% of measurements: 23-30 of 200 per variant in round 3b. Only two effects repeated across both rounds:
+- **8 threads:** physical-first pinning raises GEMM's median by 35-40% (2048³: 335 vs 247 GFLOP/s), and stalls stay rare because every pinned thread has a free SMT sibling.
+- **15-16 threads:** hard pinning makes GEMM stall in 3-7 of 20 runs, against none for OS scheduling, because no logical CPU is left free for other work.
+
+The hybrid keeps both good sides. The pooled rankings sit within noise of each other, and they differed between rounds: physical-first led round 3, and sequential led round 3b (0.703), ahead of the ideal-processor hint (0.657, measured in round 3b only). The 5a elementwise stalls at 15-16 threads stay open: hard pinning doubles their worst case but makes GEMM's worst case 3-5× lower at 15-16 threads (1024³: 53-97 vs 266-287 GFLOP/s), and GEMM is the centrepiece.
+
