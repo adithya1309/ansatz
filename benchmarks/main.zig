@@ -485,6 +485,123 @@ fn contractSuite(io: Io, arena: Allocator, allocator: Allocator, rng: std.Random
     try w.flush();
 }
 
+const Pool = tensr.Pool;
+
+const EmptyJob = struct {
+    pool: *Pool,
+    fn noop(_: u8, _: usize, _: usize) void {}
+    pub fn run(s: EmptyJob) void {
+        s.pool.run(s.pool.size(), @as(u8, 0), noop);
+    }
+};
+
+const ParCopy = struct {
+    pool: *Pool,
+    src: []const f64,
+    dst: []f64,
+    fn chunk(s: ParCopy, i: usize, w: usize) void {
+        const lo = s.src.len * i / w;
+        const hi = s.src.len * (i + 1) / w;
+        @memcpy(s.dst[lo..hi], s.src[lo..hi]);
+    }
+    pub fn run(s: ParCopy) void {
+        s.pool.run(s.pool.size(), s, chunk);
+    }
+};
+
+fn ParBin(comptime op: ops.BinaryOp) type {
+    return struct {
+        pool: *Pool,
+        a: View,
+        b: View,
+        c: View,
+        pub fn run(s: @This()) void {
+            ops.binaryParallel(s.pool, op, s.a, s.b, s.c) catch unreachable;
+        }
+    };
+}
+
+fn ParUn(comptime op: ops.UnaryOp) type {
+    return struct {
+        pool: *Pool,
+        a: View,
+        c: View,
+        pub fn run(s: @This()) void {
+            ops.unaryParallel(s.pool, op, s.a, s.c) catch unreachable;
+        }
+    };
+}
+
+fn ParRed(comptime op: ops.ReduceOp) type {
+    return struct {
+        pool: *Pool,
+        a: View,
+        pub fn run(s: @This()) void {
+            std.mem.doNotOptimizeAway(ops.reduceParallel(s.pool, op, s.a) catch unreachable);
+        }
+    };
+}
+
+const ParAxis = struct {
+    pool: *Pool,
+    a: View,
+    out: View,
+    pub fn run(s: ParAxis) void {
+        ops.reduceAxisParallel(s.pool, .sum, s.a, 0, s.out) catch unreachable;
+    }
+};
+
+fn writeParallelRow(w: *Io.Writer, kernel: []const u8, threads: usize, n: usize, s: Stats, work: f64, unit: []const u8) !void {
+    const rate = work / s.median;
+    try w.print("{s},{d},{d},{d:.0},{d:.0},{d:.0},{d:.3},{s}\n", .{ kernel, threads, n, s.median, s.q1, s.q3, rate, unit });
+    std.debug.print("{s:<10} t={d:<2} n={d:<9} {d:>12.2} {s}\n", .{ kernel, threads, n, rate, unit });
+}
+
+fn parallelSuite(io: Io, arena: Allocator, allocator: Allocator, rng: std.Random) !void {
+    const file = try createCsv(io, arena, "parallel");
+    defer file.close(io);
+    var buf: [4096]u8 = undefined;
+    var fw = file.writer(io, &buf);
+    const w = &fw.interface;
+    try writeHeader(w, io, arena, null);
+    try w.print("# logical_cpus: {d}\n# threads column overrides the threads header; bytes per element: binary 24, unary 16, copy 16, reduction 8\n", .{try std.Thread.getCpuCount()});
+    try w.print("kernel,threads,n,median_ns,q1_ns,q3_ns,rate,unit\n", .{});
+
+    const big = 10_000_000;
+    var a = try Tensor.init(allocator, &.{big});
+    defer a.deinit(allocator);
+    var b = try Tensor.init(allocator, &.{big});
+    defer b.deinit(allocator);
+    var c = try Tensor.init(allocator, &.{big});
+    defer c.deinit(allocator);
+    randomFill(a, rng, 0.1, 2);
+    randomFill(b, rng, 0.1, 2);
+    var col_out = try Tensor.init(allocator, &.{10_000});
+    defer col_out.deinit(allocator);
+    const cols = try a.view().reshape(&.{ 1_000, 10_000 });
+
+    for ([_]usize{ 1, 2, 4, 8, 12, 15, 16 }) |t| {
+        const pool = try Pool.init(allocator, io, t);
+        defer pool.deinit(allocator);
+        if (t > 1) try writeParallelRow(w, "empty_job", t, 0, measure(io, EmptyJob{ .pool = pool }), 1e9, "jobs/s");
+        try writeParallelRow(w, "copy", t, big, measure(io, ParCopy{ .pool = pool, .src = a.data, .dst = c.data }), 16 * big, "GB/s");
+        for ([_]usize{ 100_000, 1_000_000, big }) |n| {
+            const av = try a.view().slice(0, 0, n, 1);
+            const bv = try b.view().slice(0, 0, n, 1);
+            const cv = try c.view().slice(0, 0, n, 1);
+            const nf: f64 = @floatFromInt(n);
+            try writeParallelRow(w, "add", t, n, measure(io, ParBin(.add){ .pool = pool, .a = av, .b = bv, .c = cv }), 24 * nf, "GB/s");
+            try writeParallelRow(w, "mul", t, n, measure(io, ParBin(.mul){ .pool = pool, .a = av, .b = bv, .c = cv }), 24 * nf, "GB/s");
+            try writeParallelRow(w, "sqrt", t, n, measure(io, ParUn(.sqrt){ .pool = pool, .a = av, .c = cv }), 16 * nf, "GB/s");
+            try writeParallelRow(w, "exp", t, n, measure(io, ParUn(.exp){ .pool = pool, .a = av, .c = cv }), 16 * nf, "GB/s");
+            try writeParallelRow(w, "sum", t, n, measure(io, ParRed(.sum){ .pool = pool, .a = av }), 8 * nf, "GB/s");
+            try writeParallelRow(w, "max", t, n, measure(io, ParRed(.max){ .pool = pool, .a = av }), 8 * nf, "GB/s");
+        }
+        try writeParallelRow(w, "sum_axis0", t, big, measure(io, ParAxis{ .pool = pool, .a = cols, .out = col_out.view() }), 8 * big, "GB/s");
+    }
+    try w.flush();
+}
+
 pub fn main(init: std.process.Init) !void {
     if (builtin.mode != .fast) {
         std.debug.print("benchmarks must be built with -Doptimize=ReleaseFast\n", .{});
@@ -519,8 +636,12 @@ pub fn main(init: std.process.Init) !void {
         try contractSuite(io, arena, allocator, rng);
         ran = true;
     }
+    if (all or std.mem.eql(u8, suite, "parallel")) {
+        try parallelSuite(io, arena, allocator, rng);
+        ran = true;
+    }
     if (!ran) {
-        std.debug.print("usage: zig build bench -Doptimize=ReleaseFast -- roofline|matmul|tiles|elementwise|contract|all\n", .{});
+        std.debug.print("usage: zig build bench -Doptimize=ReleaseFast -- roofline|matmul|tiles|elementwise|contract|parallel|all\n", .{});
         std.process.exit(1);
     }
 }

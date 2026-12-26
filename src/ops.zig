@@ -8,6 +8,7 @@ const StridedIter = tensor.StridedIter;
 const RowIter = tensor.RowIter;
 const max_rank = tensor.max_rank;
 const gemm = @import("gemm.zig");
+const Pool = @import("pool.zig").Pool;
 
 pub const BinaryOp = enum { add, sub, mul, div, pow };
 pub const UnaryOp = enum { neg, exp, log, sin, cos, sqrt, abs };
@@ -290,18 +291,22 @@ pub fn reduce(comptime op: ReduceOp, a: View) error{EmptyReduction}!f64 {
     return switch (op) {
         .sum => flatSum(x),
         .mean => flatSum(x) / @as(f64, @floatFromInt(x.len)),
-        .prod => flatProd(x),
+        .prod => flatProdTree(x),
         .min, .max => flatMinMax(op, x),
     };
 }
 
-pub fn reduceAxis(comptime op: ReduceOp, a: View, axis: usize, out: View) error{ InvalidAxis, ShapeMismatch, EmptyReduction }!void {
+fn axisBase(a: View, axis: usize, out: View) error{ InvalidAxis, ShapeMismatch }!View {
     if (axis >= a.rank) return error.InvalidAxis;
     var fibers = a;
     fibers.shape[axis] = 1;
     const base = fibers.select(axis, 0) catch unreachable;
     if (!std.mem.eql(usize, base.dims(), out.dims())) return error.ShapeMismatch;
     assertNoAlias(out, a);
+    return base;
+}
+
+fn reduceFibers(comptime op: ReduceOp, a: View, axis: usize, base: View, out: View) error{EmptyReduction}!void {
     var fiber: View = .{
         .data = a.data,
         .offset = 0,
@@ -316,6 +321,10 @@ pub fn reduceAxis(comptime op: ReduceOp, a: View, axis: usize, out: View) error{
         fiber.offset = o[0];
         out.data[o[1]] = try reduce(op, fiber);
     }
+}
+
+pub fn reduceAxis(comptime op: ReduceOp, a: View, axis: usize, out: View) error{ InvalidAxis, ShapeMismatch, EmptyReduction }!void {
+    return reduceFibers(op, a, axis, try axisBase(a, axis, out), out);
 }
 
 pub fn dot(a: View, b: View) error{ShapeMismatch}!f64 {
@@ -373,6 +382,204 @@ pub fn batchedMatmul(a: View, b: View, c: View) error{ShapeMismatch}!void {
     for (0..a.shape[0]) |i| {
         try matmul(a.select(0, i) catch unreachable, b.select(0, i) catch unreachable, c.select(0, i) catch unreachable);
     }
+}
+
+// Minimum elements per worker, from the grain sweep (docs/benchmarks.md, 5a).
+const elementwise_grain = 4096;
+const reduce_grain = 8192;
+
+fn workerCount(n: usize, size: usize, grain: usize) usize {
+    return std.math.clamp(n / grain, 1, size);
+}
+
+fn chunkStart(aligned: bool, n: usize, offset: usize, w: usize, i: usize) usize {
+    if (i == 0) return 0;
+    if (i == w) return n;
+    const raw = n * i / w;
+    if (!aligned) return raw;
+    const abs = (offset + raw) & ~@as(usize, 7);
+    return @min(n, abs -| offset);
+}
+
+fn Split(comptime k: usize) type {
+    return struct { views: [k]View, axis: usize, flat: bool };
+}
+
+fn prepareSplit(comptime k: usize, views: [k]View, flat_split: bool) Split(k) {
+    const out = views[k - 1];
+    var all_contiguous = true;
+    for (views) |v| all_contiguous = all_contiguous and v.isContiguous();
+    if (flat_split and all_contiguous) {
+        var flat: [k]View = undefined;
+        for (views, &flat) |v, *f| f.* = v.reshape(&.{v.size()}) catch unreachable;
+        return .{ .views = flat, .axis = 0, .flat = true };
+    }
+    var axis: usize = 0;
+    for (out.dims(), 0..) |d, j| {
+        if (d > out.shape[axis]) axis = j;
+    }
+    return .{ .views = views, .axis = axis, .flat = false };
+}
+
+fn splitChunk(comptime k: usize, s: Split(k), i: usize, w: usize) [k]View {
+    const out = s.views[k - 1];
+    const axis = if (out.shape[0] >= w) 0 else s.axis;
+    const len = out.shape[axis];
+    const lo = chunkStart(s.flat, len, out.offset, w, i);
+    const hi = chunkStart(s.flat, len, out.offset, w, i + 1);
+    var parts: [k]View = undefined;
+    for (s.views, &parts) |v, *p| p.* = v.slice(axis, lo, hi, 1) catch unreachable;
+    return parts;
+}
+
+pub fn binaryParallel(pool: *Pool, comptime op: BinaryOp, a: View, b: View, out: View) error{ShapeMismatch}!void {
+    const ab = try broadcastInput(a, out.dims());
+    const bb = try broadcastInput(b, out.dims());
+    assertCanWrite(out, ab);
+    assertCanWrite(out, bb);
+    const workers = workerCount(out.size(), pool.size(), elementwise_grain);
+    if (workers == 1 or out.rank == 0) return binary(op, ab, bb, out);
+    const Job = struct {
+        s: Split(3),
+        fn run(j: @This(), i: usize, w: usize) void {
+            const p = splitChunk(3, j.s, i, w);
+            binary(op, p[0], p[1], p[2]) catch unreachable;
+        }
+    };
+    pool.run(workers, Job{ .s = prepareSplit(3, .{ ab, bb, out }, true) }, Job.run);
+}
+
+pub fn unaryParallel(pool: *Pool, comptime op: UnaryOp, a: View, out: View) error{ShapeMismatch}!void {
+    const ab = try broadcastInput(a, out.dims());
+    assertCanWrite(out, ab);
+    const workers = workerCount(out.size(), pool.size(), elementwise_grain);
+    if (workers == 1 or out.rank == 0) return unary(op, ab, out);
+    const Job = struct {
+        s: Split(2),
+        fn run(j: @This(), i: usize, w: usize) void {
+            const p = splitChunk(2, j.s, i, w);
+            unary(op, p[0], p[1]) catch unreachable;
+        }
+    };
+    pool.run(workers, Job{ .s = prepareSplit(2, .{ ab, out }, true) }, Job.run);
+}
+
+// The tree sum splits into up to 8 leaves per worker.
+const max_reduce_workers = 16;
+const max_leaves = 8 * max_reduce_workers;
+const prod_block = 64 * 1024;
+const prod_chunks = 64;
+
+fn treeLeaves(start: usize, len: usize, depth: usize, leaves: *[max_leaves][2]usize, count: *usize) void {
+    if (depth == 0 or len <= sum_block) {
+        leaves[count.*] = .{ start, len };
+        count.* += 1;
+        return;
+    }
+    const half = len / 2;
+    treeLeaves(start, half, depth - 1, leaves, count);
+    treeLeaves(start + half, len - half, depth - 1, leaves, count);
+}
+
+fn combineTree(len: usize, depth: usize, partial: []const f64, next: *usize) f64 {
+    if (depth == 0 or len <= sum_block) {
+        next.* += 1;
+        return partial[next.* - 1];
+    }
+    const half = len / 2;
+    const left = combineTree(half, depth - 1, partial, next);
+    return left + combineTree(len - half, depth - 1, partial, next);
+}
+
+fn flatProdTree(x: []const f64) f64 {
+    if (x.len <= prod_block) return flatProd(x);
+    var p: f64 = 1;
+    for (0..prod_chunks) |c| p *= flatProd(x[x.len * c / prod_chunks .. x.len * (c + 1) / prod_chunks]);
+    return p;
+}
+
+fn parallelSum(pool: *Pool, x: []const f64, workers: usize) f64 {
+    var partial: [max_leaves]f64 = undefined;
+    const depth = std.math.log2_int_ceil(usize, 8 * workers);
+    var leaves: [max_leaves][2]usize = undefined;
+    var count: usize = 0;
+    treeLeaves(0, x.len, depth, &leaves, &count);
+    const Job = struct {
+        x: []const f64,
+        leaves: []const [2]usize,
+        partial: *[max_leaves]f64,
+        fn run(j: @This(), i: usize, w: usize) void {
+            const n = j.leaves.len;
+            for (n * i / w..n * (i + 1) / w) |l| j.partial[l] = flatSum(j.x[j.leaves[l][0]..][0..j.leaves[l][1]]);
+        }
+    };
+    pool.run(@min(workers, count), Job{ .x = x, .leaves = leaves[0..count], .partial = &partial }, Job.run);
+    var next: usize = 0;
+    return combineTree(x.len, depth, partial[0..count], &next);
+}
+
+pub fn reduceParallel(pool: *Pool, comptime op: ReduceOp, a: View) error{EmptyReduction}!f64 {
+    const n = a.size();
+    if (n == 0 or !a.isContiguous()) return reduce(op, a);
+    const x = flatSlice(a);
+    if (op == .prod) {
+        const workers = @min(prod_chunks, workerCount(n, pool.size(), reduce_grain));
+        if (workers == 1 or n <= prod_block) return flatProdTree(x);
+        var partial: [prod_chunks]f64 = undefined;
+        const Job = struct {
+            x: []const f64,
+            partial: *[prod_chunks]f64,
+            fn run(j: @This(), i: usize, w: usize) void {
+                for (prod_chunks * i / w..prod_chunks * (i + 1) / w) |c| {
+                    j.partial[c] = flatProd(j.x[j.x.len * c / prod_chunks .. j.x.len * (c + 1) / prod_chunks]);
+                }
+            }
+        };
+        pool.run(workers, Job{ .x = x, .partial = &partial }, Job.run);
+        var p: f64 = 1;
+        for (partial) |c| p *= c;
+        return p;
+    }
+    const workers = @min(max_reduce_workers, workerCount(n, pool.size(), reduce_grain));
+    if (workers == 1) return reduce(op, a);
+    switch (op) {
+        .sum => return parallelSum(pool, x, workers),
+        .mean => return parallelSum(pool, x, workers) / @as(f64, @floatFromInt(n)),
+        .min, .max => {
+            var partial: [max_leaves]f64 = undefined;
+            const Job = struct {
+                x: []const f64,
+                partial: *[max_leaves]f64,
+                fn run(j: @This(), i: usize, w: usize) void {
+                    j.partial[i] = flatMinMax(op, j.x[j.x.len * i / w .. j.x.len * (i + 1) / w]);
+                }
+            };
+            pool.run(workers, Job{ .x = x, .partial = &partial }, Job.run);
+            var m = partial[0];
+            for (partial[0..workers]) |v| {
+                if (std.math.isNan(v)) return v;
+                if (if (op == .min) v < m else v > m) m = v;
+            }
+            return m;
+        },
+        .prod => unreachable,
+    }
+}
+
+pub fn reduceAxisParallel(pool: *Pool, comptime op: ReduceOp, a: View, axis: usize, out: View) error{ InvalidAxis, ShapeMismatch, EmptyReduction }!void {
+    const base = try axisBase(a, axis, out);
+    const workers = @min(out.size(), workerCount(a.size(), pool.size(), reduce_grain));
+    if (workers <= 1 or a.shape[axis] == 0 or out.rank == 0) return reduceFibers(op, a, axis, base, out);
+    const Job = struct {
+        a: View,
+        axis: usize,
+        s: Split(2),
+        fn run(j: @This(), i: usize, w: usize) void {
+            const p = splitChunk(2, j.s, i, w);
+            reduceFibers(op, j.a, j.axis, p[0], p[1]) catch unreachable;
+        }
+    };
+    pool.run(workers, Job{ .a = a, .axis = axis, .s = prepareSplit(2, .{ base, out }, false) }, Job.run);
 }
 
 pub const ContractWorkspace = gemm.Packed(gemm.default_config).Workspace;
@@ -1026,6 +1233,174 @@ fn allocatingContraction(allocator: Allocator) !void {
 
 test "allocation failure in tensordot leaks nothing" {
     try testing.checkAllAllocationFailures(testing.allocator, allocatingContraction, .{});
+}
+
+const pool_sizes = [_]usize{ 1, 3, 16 };
+
+test "parallel elementwise matches serial bitwise on every layout and pool size" {
+    var prng = std.Random.DefaultPrng.init(60);
+    const rng = prng.random();
+    var flat_a = try positiveTensor(rng, &.{45_007});
+    defer flat_a.deinit(testing.allocator);
+    var flat_b = try positiveTensor(rng, &.{45_007});
+    defer flat_b.deinit(testing.allocator);
+    var m = try positiveTensor(rng, &.{ 5, 9001 });
+    defer m.deinit(testing.allocator);
+    var mt = try positiveTensor(rng, &.{ 9001, 5 });
+    defer mt.deinit(testing.allocator);
+    var wide = try positiveTensor(rng, &.{ 5, 18_002 });
+    defer wide.deinit(testing.allocator);
+    var col = try positiveTensor(rng, &.{ 5, 1 });
+    defer col.deinit(testing.allocator);
+    var row = try positiveTensor(rng, &.{9001});
+    defer row.deinit(testing.allocator);
+    var s = [_]f64{1.7};
+    const scalar = try View.fromSlice(&s, &.{});
+    var empty = try Tensor.zeros(testing.allocator, &.{ 0, 9001 });
+    defer empty.deinit(testing.allocator);
+    const Case = struct { View, View };
+    const cases = [_]Case{
+        .{ flat_a.view(), flat_b.view() },
+        .{ m.view(), m.view() },
+        .{ try mt.view().transpose(), m.view() },
+        .{ try wide.view().slice(1, 0, 18_002, 2), try mt.view().transpose() },
+        .{ col.view(), row.view() },
+        .{ m.view(), scalar },
+        .{ scalar, scalar },
+        .{ empty.view(), empty.view() },
+    };
+
+    for (pool_sizes) |size| {
+        const pool = try Pool.init(testing.allocator, testing.io, size);
+        defer pool.deinit(testing.allocator);
+        for (cases) |c| {
+            var shape_buf: [max_rank]usize = undefined;
+            const shape = try tensor.broadcastShape(c[0].dims(), c[1].dims(), &shape_buf);
+            var ref = try Tensor.init(testing.allocator, shape);
+            defer ref.deinit(testing.allocator);
+            var out = try Tensor.init(testing.allocator, shape);
+            defer out.deinit(testing.allocator);
+            inline for (binary_ops) |op| {
+                try binary(op, c[0], c[1], ref.view());
+                try binaryParallel(pool, op, c[0], c[1], out.view());
+                try expectBitwise(ref.view(), out.view());
+            }
+            inline for (unary_ops) |op| {
+                try unary(op, c[0], ref.view());
+                try unaryParallel(pool, op, c[0], out.view());
+                try expectBitwise(ref.view(), out.view());
+            }
+        }
+    }
+}
+
+test "parallel elementwise works in place" {
+    var prng = std.Random.DefaultPrng.init(61);
+    const rng = prng.random();
+    var a = try positiveTensor(rng, &.{ 9, 4100 });
+    defer a.deinit(testing.allocator);
+    var b = try positiveTensor(rng, &.{ 9, 4100 });
+    defer b.deinit(testing.allocator);
+    var ref = try Tensor.init(testing.allocator, &.{ 9, 4100 });
+    defer ref.deinit(testing.allocator);
+    const pool = try Pool.init(testing.allocator, testing.io, 4);
+    defer pool.deinit(testing.allocator);
+    try binary(.div, a.view(), b.view(), ref.view());
+    try unary(.sqrt, ref.view(), ref.view());
+
+    try binaryParallel(pool, .div, a.view(), b.view(), a.view());
+    try unaryParallel(pool, .sqrt, a.view(), a.view());
+
+    try expectBitwise(ref.view(), a.view());
+}
+
+test "parallel sum and mean are bitwise equal to serial for every pool size" {
+    var prng = std.Random.DefaultPrng.init(62);
+    const rng = prng.random();
+    for ([_]usize{ 1, 1025, 3 * 8193, 100_003, 1_000_000 }) |n| {
+        var x = try randomTensor(testing.allocator, rng, &.{n});
+        defer x.deinit(testing.allocator);
+        const sum = try reduce(.sum, x.view());
+        const mean = try reduce(.mean, x.view());
+
+        for (pool_sizes ++ [_]usize{ 2, 8, 40 }) |size| {
+            const pool = try Pool.init(testing.allocator, testing.io, size);
+            defer pool.deinit(testing.allocator);
+
+            try testing.expectEqual(@as(u64, @bitCast(sum)), @as(u64, @bitCast(try reduceParallel(pool, .sum, x.view()))));
+            try testing.expectEqual(@as(u64, @bitCast(mean)), @as(u64, @bitCast(try reduceParallel(pool, .mean, x.view()))));
+        }
+    }
+}
+
+test "parallel min, max and prod match serial" {
+    var prng = std.Random.DefaultPrng.init(63);
+    const rng = prng.random();
+    for ([_]usize{ 1, 3 * 8193, 100_003, 300_001 }) |n| {
+        var x = try randomTensor(testing.allocator, rng, &.{n});
+        defer x.deinit(testing.allocator);
+        var near_one = try Tensor.init(testing.allocator, &.{n});
+        defer near_one.deinit(testing.allocator);
+        for (near_one.data) |*e| e.* = 1 + (rng.float(f64) * 2 - 1) * 1e-4;
+        const prod = try reduce(.prod, near_one.view());
+
+        for (pool_sizes ++ [_]usize{40}) |size| {
+            const pool = try Pool.init(testing.allocator, testing.io, size);
+            defer pool.deinit(testing.allocator);
+
+            try testing.expectEqual(try reduce(.min, x.view()), try reduceParallel(pool, .min, x.view()));
+            try testing.expectEqual(try reduce(.max, x.view()), try reduceParallel(pool, .max, x.view()));
+            try testing.expectEqual(@as(u64, @bitCast(prod)), @as(u64, @bitCast(try reduceParallel(pool, .prod, near_one.view()))));
+            for ([_]usize{ 0, n / 3, n - 1 }) |pos| {
+                const saved = x.data[pos];
+                x.data[pos] = std.math.nan(f64);
+                try testing.expect(std.math.isNan(try reduceParallel(pool, .max, x.view())));
+                try testing.expect(std.math.isNan(try reduceParallel(pool, .min, x.view())));
+                x.data[pos] = saved;
+            }
+        }
+    }
+}
+
+test "parallel reductions keep the empty-input errors" {
+    const pool = try Pool.init(testing.allocator, testing.io, 4);
+    defer pool.deinit(testing.allocator);
+    var e = try Tensor.zeros(testing.allocator, &.{ 0, 3 });
+    defer e.deinit(testing.allocator);
+
+    try testing.expectError(error.EmptyReduction, reduceParallel(pool, .max, e.view()));
+    try testing.expectError(error.EmptyReduction, reduceParallel(pool, .mean, e.view()));
+    try testing.expectEqual(0, try reduceParallel(pool, .sum, e.view()));
+}
+
+test "parallel reduceAxis matches serial bitwise" {
+    var prng = std.Random.DefaultPrng.init(64);
+    const rng = prng.random();
+    var a = try randomTensor(testing.allocator, rng, &.{ 370, 530 });
+    defer a.deinit(testing.allocator);
+    var thin = try randomTensor(testing.allocator, rng, &.{ 3, 100_000 });
+    defer thin.deinit(testing.allocator);
+    const Case = struct { View, usize };
+    const cases = [_]Case{ .{ a.view(), 1 }, .{ a.view(), 0 }, .{ thin.view(), 1 }, .{ thin.view(), 0 }, .{ try a.view().transpose(), 1 } };
+
+    for (pool_sizes) |size| {
+        const pool = try Pool.init(testing.allocator, testing.io, size);
+        defer pool.deinit(testing.allocator);
+        for (cases) |c| {
+            var shape = c[0];
+            shape.shape[c[1]] = 1;
+            const out_shape = (shape.select(c[1], 0) catch unreachable).dims();
+            var ref = try Tensor.init(testing.allocator, out_shape);
+            defer ref.deinit(testing.allocator);
+            var out = try Tensor.init(testing.allocator, out_shape);
+            defer out.deinit(testing.allocator);
+            inline for (.{ ReduceOp.sum, ReduceOp.max }) |op| {
+                try reduceAxis(op, c[0], c[1], ref.view());
+                try reduceAxisParallel(pool, op, c[0], c[1], out.view());
+                try expectBitwise(ref.view(), out.view());
+            }
+        }
+    }
 }
 
 fn allocatingOps(allocator: Allocator) !void {

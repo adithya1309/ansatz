@@ -1,6 +1,6 @@
-# Benchmarks (Milestone 4: kernel engine)
+# Benchmarks (Milestones 4 and 5: kernel engine and parallel execution)
 
-All numbers are single-threaded f64 on a Ryzen 9 8945HS (Zen 4), Zig 0.17.1 ReleaseFast, Windows 11, AC power, ASUS "Turbo" scheme with Windows power mode "best performance". Every value is the median of 7 or 21 samples, each sample at least 1 ms after a warm-up call. Raw data with metadata headers is in `benchmarks/results/`.
+Milestone 4 numbers are single-threaded; Milestone 5 tables give the thread count. All numbers are f64 on a Ryzen 9 8945HS (Zen 4), Zig 0.17.1 ReleaseFast, Windows 11, AC power, ASUS "Turbo" scheme with Windows power mode "best performance". Every value is the median of 7 or 21 samples, each sample at least 1 ms after a warm-up call. Raw data with metadata headers is in `benchmarks/results/`.
 
 Reproduce:
 ```powershell
@@ -237,3 +237,65 @@ Before the fix vs after it, `max` vs the old kernel: 3.2-3.9× at 10³ and 10⁵
 - In this run, transposed `add` at 316² on AVX2 read 35.8 GB/s, against 48.9 earlier the same day with identical `binary` code. I treat that as run-to-run noise. The back-to-back A/B was done on AVX-512 only.
 
 Still open: `tensordot` at 256³ remains about 17% below a direct `Packed.matmul` (51.8 vs 62.5 in this run), unprofiled, probably the per-call output allocation.
+
+# Milestone 5a: thread pool, parallel elementwise and reductions
+
+`Pool` keeps `count - 1` workers alive, and the calling thread acts as worker 0. A job is a type-erased function plus a context pointer. The caller bumps a per-worker generation counter (each on its own cache line) and wakes the workers, runs its own share, then waits for a shared pending count to reach zero. Each wait spins 3000 `pause` iterations before a futex sleep. A job does not allocate.
+
+Every parallel op is bitwise equal to its serial version:
+- elementwise chunks call the serial kernel
+- `sum`/`mean` evaluate the same pairwise tree as `reduce`, with leaves spread across workers
+- `prod` multiplies the same 64 fixed chunks, which the serial `reduce(.prod)` now also uses
+- `reduceAxis` splits output rows
+
+The tests check pool sizes 1, 2, 3, 8, 16 and 40.
+
+## Scaling (`parallel-*.csv`)
+
+GB/s, AVX-512 build (empty job: jobs/s). `*` marks IQR/median above 0.25. The AVX2 build agrees within noise, except at 16 threads (see below).
+
+| Kernel | n | 1 | 2 | 4 | 8 | 12 | 15 | 16 |
+|---|---|---|---|---|---|---|---|---|
+| empty job | | | 30.2M | 6.8M | 2.5M | 1.5M | 1.1M* | 0.02M |
+| copy (`@memcpy` chunks) | 10⁷ | 24 | 27 | 35 | 33 | 33 | 33 | 33 |
+| add | 10⁵ | 104 | 113 | 228 | 474 | 601 | 703* | 42 |
+| add | 10⁶ | 24* | 42* | 59* | 86 | 97 | 94 | 89* |
+| add | 10⁷ | 21 | 30* | 34 | 38 | 37 | 37 | 37 |
+| sqrt | 10⁶ | 35 | 38* | 72 | 143 | 219 | 191* | 124 |
+| exp | 10⁷ | 1.9 | 3.3 | 5.6 | 9.7 | 13 | 16 | 14 |
+| sum | 10⁵ | 100 | 188 | 217 | 272 | 230 | 214 | 227 |
+| sum | 10⁶ | 87 | 114 | 212 | 382 | 433 | 554 | 293* |
+| sum | 10⁷ | 39 | 44 | 44 | 46 | 46 | 47 | 47 |
+| max | 10⁶ | 101 | 118 | 461* | 466 | 521 | 552* | 470* |
+| sum over axis 0, 1000×10⁴ | 10⁷ | 3.1 | 4.1* | 6.0 | 11 | 15 | 17 | 12* |
+
+- **DRAM:** at 10⁷, 4 threads saturate memory. add reaches 34-38 GB/s against a multi-threaded copy ceiling of 33-36 GB/s (AVX2 build: 36), and sum/max reach 46-47. More threads add nothing.
+- **In cache (10⁵-10⁶):** add at 10⁵ scales 6.8× to 703 GB/s at 15 threads, sum at 10⁶ 6.4×, and sqrt at 10⁶ 6.3× at 12 threads. sum at 10⁵ stops near 230-290 GB/s, where each of the 12 workers gets about 8k elements (under 1 µs of work) and synchronisation dominates.
+- **SMT:** the scalar-libm `exp` goes from 9.7 GB/s at 8 threads to 16 at 15 (+65%), so SMT hides its latency. The memory-bound kernels gain nothing from the 8 → 15 step at 10⁷. (5b adds the full 1-16 study with GEMM.)
+- **16 threads, one per logical CPU, is unstable.** On the AVX-512 run, the empty job fell from 1.1M to 21k jobs/s and add at 10⁵ from 703 to 42 GB/s. The AVX2 run happened to be fine at 16, but round 3 below hit the collapse at 16 threads with every spin setting. Likely cause: with every logical CPU taken, any other runnable thread preempts a worker, and the whole job waits for it. README tells callers to use at most 15 on this machine.
+- **Axis-0 reduction:** this case runs the strided serial column reduction in every chunk. It scales 5.5× but from a slow base, and a vectorised column kernel is still open.
+- **Cutoff:** elementwise ops run serially below 2 × 4096 elements, reductions below 2 × 8192.
+
+## Ablations (`ablations5a-*.csv`)
+
+Rule for 5a (the user's request): keep the faster worst case. For each option and target case, take the lowest median over 2 runs × 2 builds. Then compare each option's geometric mean of its worst-case-to-best ratios across the decision's cases, and keep the higher one. Simplicity does not break ties. A gap under 3% or inside the IQRs is still decided this way, but marked "within noise". Every variant passed the same bitwise tests before timing.
+
+Round 1 (`ablations5a-{znver4,x86_64_v3}-run{1,2}.csv`) ran at 16 threads with grains of 32k/64k elements, before the 16-thread instability was known. Later rounds re-ran the pool decisions at 8-16 threads. Each entry below is the first option vs the second, worst-case GB/s (jobs/s for the empty job).
+
+| # | Decision | Options | Worst case | Kept |
+|---|---|---|---|---|
+| P1 | Pool | own (generation counter + futex) / `std.Io.Group` | empty job 42k vs 122k (the own pool's other three runs: about 1.15M). add 10⁵: 160 vs 85. add 10⁶: 103 vs 66. sum 10⁶: 201 vs 146. 10⁷ ties | own (1.4-1.9× on kernels; `Io.Group` wins only the empty-job worst case, and it was not re-run at 15 threads) |
+| P2 | Waiting | spin then futex / futex only | empty job 42k vs 31k. add 10⁵: 160 vs 84. add 10⁶: 103 vs 93. sum 10⁶: 201 vs 162 | spin then futex |
+| P6 | Spin budget (`pause` iterations; worker / main) | 1000, 3000, 10000; split budgets; waking only sleeping workers | Round 3 (`-round3`, all workers forced, 8/12/15/16 threads): 1000/1000 collapses from 12 threads up (sum 3·10⁵ at 15 threads: 68 vs 449 for 3000/3000). 10000/1000 matches 3000/3000 at 15 threads (geomean 0.77 vs 0.78, within noise) but falls further at 12 and 16 (0.72 vs 0.76, 0.10 vs 0.24). Round 2 (`-round2`): waking only sleeping workers never helped (empty-job worst 34k vs 1.06M) | 3000/3000 (clear at 12 and 16 threads, within noise at 15) |
+| P3 | Chunk boundaries | rounded to 8 elements / raw | grain 1024: 10⁴ 166 vs 172, 10⁵ 66.8 vs 67.4, 10⁶ 106.5 vs 97.3 | rounded (geomean +1.3%, within noise) |
+| P4 | Contiguous split | flat 1-D / along an axis | 10⁷: 37.8 vs 37.3. 2×5·10⁶: 38.3 vs 37.7. 3162²: 38.0 vs 37.8 | flat (+1%, within noise) |
+| P5 | Worker count | grain-based / all workers above one cutoff | add 3·10⁴: 113 vs 117. 10⁵: 156 vs 78. 3·10⁵: 385 vs 200. 10⁶: 96 vs 104. sum 3·10⁴: 128 vs 129. 10⁵: 119 vs 124. 3·10⁵: 203 vs 76. 10⁶: 194 vs 186 | grain-based (2-2.7× in the middle range, within 3-8% elsewhere) |
+| P7 | Sum partition | pairwise tree (bitwise equal to serial) / per-worker chunks | 10⁶: 187 vs 200. 10⁷: 47.8 vs 48.0 | tree, required by the acceptance criteria. Cost of determinism: 7% at 10⁶, none at 10⁷ |
+| P8 | `prod` | parallel over 64 fixed chunks / serial | 10⁶: 158 vs 48. 10⁷: 49 vs 41 | parallel. Serial `reduce(.prod)` adopted the same chunking, so both stay bitwise equal |
+| P9 | `reduceAxis` | rows across workers / serial | last axis of 10⁴×10³: 47.1 vs 41.8. Axis 0 of 10³×10⁴: 18.4 vs 2.8 | parallel |
+| P10 | Tree leaves | contiguous ranges / round-robin | 10⁶ at 3/8/16 threads: 158 vs 152, 391 vs 350, 213 vs 184. 10⁷: 46.0 vs 44.2, 47.0 vs 46.6, 47.9 vs 48.4 | contiguous |
+| G | Grain (minimum elements per worker) | sweep | Round 4 (`-round4`, 15 threads): elementwise 4k/8k/16k/32k/64k, geomean 0.95/0.89/0.54/0.68/0.48. Reductions 8k-128k, with 8k best at 0.92. Both winners sat at the sweep's edge, so `ablations5a-grain-*` went lower: elementwise 1024/2048/4096 at 0.31/0.66/0.82, and sum 2048/4096/8192 at 0.78/0.53/0.91 | 4096 and 8192 (within noise: an earlier stdout-only check, not kept, favoured 2048 and 4096) |
+
+Grain vs serial (`ablations5a-grain-*`, worst case): add at 3·10⁴ is 266 vs 103 GB/s and sum at 3·10⁴ is 138 vs 122. At 10⁴ parallel ties or loses, which is why the cutoff sits near 8k-16k elements.
+
+**Known issue: sporadic stalls.** In every 15-thread sweep, about one run in four of a case slows down 2-30× for the whole measurement, and it hits random variants. For example, add at 2·10⁴ with grain 1024 measured 12 GB/s in one run and 264-304 in the other three. The cause is not diagnosed; preemption of a worker by another process is the leading guess, and the 5b pinning ablation is the next test of it. The worst-case rule is sensitive to these stalls, which is why the close margins above are marked within noise.

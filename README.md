@@ -18,7 +18,7 @@ zig build test
 zig build test -Doptimize=ReleaseSafe
 zig fmt --check .
 zig build demo -Doptimize=ReleaseSafe
-zig build bench -Doptimize=ReleaseFast -- roofline|matmul|tiles|elementwise|contract|all
+zig build bench -Doptimize=ReleaseFast -- roofline|matmul|tiles|elementwise|contract|parallel|all
 uv run --with numpy python benchmarks/numpy_matmul.py
 uv run --with numpy python benchmarks/numpy_elementwise.py
 ```
@@ -34,8 +34,10 @@ uv run --with numpy python benchmarks/numpy_elementwise.py
 - `ops` and `linalg` functions write into a caller-supplied output. The `*Alloc` variants and `linalg.solve`/`identity`/`diag` return a new `Tensor`.
 - Elementwise `binary`/`unary` broadcast their inputs to the output's shape. The output may be exactly an input (in-place); any other overlap with an input is an assertion. Reductions, `dot`/`outer`/`matvec`/`matmul` and `luSolve` require outputs that don't overlap their inputs at all. The overlap check compares address ranges, so it is conservative.
 - Elementwise `binary`/`unary` take a flat `@Vector` path when every operand is contiguous and otherwise loop along the last axis. Their results are bitwise equal to `binaryReference`/`unaryReference` on every layout. `exp`, `log`, `sin`, `cos` and `pow` call scalar math per element.
-- `reduce` on a contiguous input uses vector kernels: `sum`/`mean` sum pairwise over 1024-element blocks with 4 vector accumulators, so the order differs from `reduceReference`. The error is at most `(ceil(log2 n) + 1024)·eps·Σ|x|`. `prod` stays within `2·n·eps·|p|` of the reference. `min`/`max` equal the reference in value, but on a tie between +0 and -0 the sign may differ. Non-contiguous inputs use the reference path.
+- `reduce` on a contiguous input uses vector kernels: `sum`/`mean` sum pairwise over 1024-element blocks with 4 vector accumulators, so the order differs from `reduceReference`. The error is at most `(ceil(log2 n) + 1024)·eps·Σ|x|`. `prod` multiplies 64 fixed chunks in order (above 65536 elements) and stays within `2·n·eps·|p|` of the reference. `min`/`max` equal the reference in value, but on a tie between +0 and -0 the sign may differ. Non-contiguous inputs use the reference path.
 - `copyTo` (and so `clone`) copies with one `@memcpy` when both views are contiguous, and otherwise row by row along the last axis. The result is identical to `copyToReference`.
+- `Pool.init(allocator, io, count)` starts `count - 1` worker threads; the calling thread is worker 0. `run(workers, ctx, f)` calls `f(ctx, i, workers)` once for each `i < workers` and returns when all calls are done. It does not allocate, must not be called from inside a job (assertion), and one pool serves one caller thread at a time. `deinit(allocator)` joins the workers. On this 16-thread machine use at most 15: a pool with one thread per logical CPU loses jobs to preemption (docs/benchmarks.md, 5a).
+- `binaryParallel`, `unaryParallel`, `reduceParallel` and `reduceAxisParallel` take a `*Pool` and have the same arguments, errors and aliasing rules as their serial versions. Elementwise ops split the output into chunks of at least 4096 elements and run the serial kernel on each chunk, so results are bitwise equal to `binary`/`unary`. `reduceParallel` uses up to 16 workers with at least 8192 elements each. `sum`/`mean` evaluate the same pairwise tree as `reduce`, and `prod` the same 64 fixed chunks, so both are bitwise equal to `reduce` for every pool size. `min`/`max` equal `reduce` in value and, like it, return the first NaN. Non-contiguous inputs to `reduceParallel` run serially. `reduceAxisParallel` splits the output rows and is bitwise equal to `reduceAxis`.
 - `reduce(.sum)` uses pairwise summation. `min`/`max` propagate NaN. `mean`/`min`/`max` of an empty tensor return `EmptyReduction`; an empty sum is 0 and an empty product is 1.
 - `linalg.luFactor` returns `Singular` when a pivot satisfies `|pivot| <= n * eps * max|A_ij|`, measured before factoring. `solve` never forms an inverse.
 - `Dual(T)` is forward-mode AD for `T = f64` or a nested `Dual`. `Dual(Dual(f64))` gives exact second derivatives. Constant exponents only for `pow`.
