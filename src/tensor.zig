@@ -283,8 +283,8 @@ pub const View = struct {
             std.mem.swap(usize, &h, &w);
         } else if (v.strides[0] != big or v.strides[1] != small) return null;
         const rem = v.offset % big;
+        if (rem + (w - 1) * small >= big) return null;
         const c0 = rem / small;
-        if (c0 + w > big / small) return null;
         const r0 = v.offset / big;
         return .{ rem % small, r0, r0 + h, c0, c0 + w };
     }
@@ -296,7 +296,7 @@ pub const View = struct {
         if (a.rank == 2 and b.rank == 2 and a.data.ptr == b.data.ptr) {
             const big = @max(a.strides[0], a.strides[1]);
             const small = @min(a.strides[0], a.strides[1]);
-            if (small > 0 and big > small and big % small == 0) {
+            if (small > 0 and big > small) {
                 if (latticeBlock(a, big, small)) |ra| {
                     if (latticeBlock(b, big, small)) |rb| return ra[0] == rb[0] and ra[1] < rb[2] and rb[1] < ra[2] and ra[3] < rb[4] and rb[3] < ra[4];
                 }
@@ -658,6 +658,19 @@ test "overlap is exact for blocks of a column-strided matrix" {
     const results = [_]bool{ View.overlaps(even, odd), View.overlaps(even_left, even_right), View.overlaps(odd_col, odd), View.overlaps(try even_right.transpose(), even) };
 
     try testing.expectEqualSlices(bool, &.{ false, false, true, true }, &results);
+}
+
+test "overlap is exact for column blocks when the row stride is not a multiple of the column stride" {
+    var t = try iota(testing.allocator, &.{ 4, 7 });
+    defer t.deinit(testing.allocator);
+    const v = try t.view().slice(1, 0, 7, 2);
+    const left = try v.slice(1, 0, 2, 1);
+    const right = try v.slice(1, 2, 4, 1);
+    const lower_right = try (try v.slice(0, 2, 4, 1)).slice(1, 2, 4, 1);
+
+    const results = [_]bool{ View.overlaps(left, right), View.overlaps(try left.transpose(), right), View.overlaps(lower_right, right), View.overlaps(lower_right, left) };
+
+    try testing.expectEqualSlices(bool, &.{ false, false, true, false }, &results);
 }
 
 test "merge collapses compatible axis runs without copying" {

@@ -386,10 +386,15 @@ pub fn choleskyBlocked(pool: *Pool, ws: *const Gemm.Workspace, a: View) error{ S
 fn scaledTwoNorm(v: View) f64 {
     var scale: f64 = 0;
     var ssq: f64 = 1;
+    var saw_inf = false;
     var it = StridedIter(1).init(.{v});
     while (it.next()) |o| {
         const x = @abs(v.data[o[0]]);
         if (x == 0) continue;
+        if (std.math.isInf(x)) {
+            saw_inf = true;
+            continue;
+        }
         if (scale < x) {
             const r = scale / x;
             ssq = 1 + ssq * r * r;
@@ -399,6 +404,7 @@ fn scaledTwoNorm(v: View) f64 {
             ssq += r * r;
         }
     }
+    if (saw_inf and !std.math.isNan(ssq)) return std.math.inf(f64);
     return scale * @sqrt(ssq);
 }
 
@@ -410,6 +416,7 @@ pub fn vectorNorm(comptime kind: VectorNorm, v: View) error{ShapeMismatch}!f64 {
     var acc: f64 = 0;
     for (0..v.shape[0]) |i| {
         const x = @abs(v.data[v.offset + i * v.strides[0]]);
+        if (std.math.isNan(x)) return x;
         acc = if (kind == .one) acc + x else @max(acc, x);
     }
     return acc;
@@ -427,6 +434,7 @@ pub fn matrixNorm(comptime kind: MatrixNorm, m: View) error{ShapeMismatch}!f64 {
             for (0..m.shape[0]) |i| {
                 var row: f64 = 0;
                 for (0..m.shape[1]) |j| row += @abs(m.data[at2(m, i, j)]);
+                if (std.math.isNan(row)) return row;
                 best = @max(best, row);
             }
             return best;
@@ -602,6 +610,27 @@ test "norms give hand-computed values and avoid overflow" {
     try testing.expectApproxEqRel(1e-200 * std.math.sqrt2, try vectorNorm(.two, tiny.view()), 1e-15);
     try testing.expectError(error.ShapeMismatch, vectorNorm(.two, m.view()));
     try testing.expectError(error.ShapeMismatch, matrixNorm(.one, v.view()));
+}
+
+test "norms propagate NaN and return Inf for several infinite entries" {
+    const inf = std.math.inf(f64);
+    const nan = std.math.nan(f64);
+    var two_inf = try Tensor.fromSlice(testing.allocator, &.{2}, &.{ inf, -inf });
+    defer two_inf.deinit(testing.allocator);
+    var inf_nan = try Tensor.fromSlice(testing.allocator, &.{2}, &.{ inf, nan });
+    defer inf_nan.deinit(testing.allocator);
+    var nan_first = try Tensor.fromSlice(testing.allocator, &.{2}, &.{ nan, 1 });
+    defer nan_first.deinit(testing.allocator);
+    var m = try Tensor.fromSlice(testing.allocator, &.{ 2, 2 }, &.{ nan, 0, 1, 1 });
+    defer m.deinit(testing.allocator);
+    var m_inf = try Tensor.fromSlice(testing.allocator, &.{ 2, 2 }, &.{ inf, 1, 1, inf });
+    defer m_inf.deinit(testing.allocator);
+
+    const infinite = [_]f64{ try vectorNorm(.two, two_inf.view()), try matrixNorm(.frobenius, m_inf.view()) };
+    const not_a_number = [_]f64{ try vectorNorm(.two, inf_nan.view()), try vectorNorm(.inf, nan_first.view()), try vectorNorm(.one, nan_first.view()), try matrixNorm(.inf, m.view()), try matrixNorm(.one, m.view()), try matrixNorm(.frobenius, m.view()) };
+
+    for (infinite) |x| try testing.expect(std.math.isPositiveInf(x));
+    for (not_a_number) |x| try testing.expect(std.math.isNan(x));
 }
 
 test "identity and diag" {
@@ -877,6 +906,37 @@ test "Cholesky gives A = L L^T within n eps and leaves the upper triangle untouc
             try ops.binary(.sub, llt.view(), a.view(), llt.view());
             try testing.expect(try matrixNorm(.frobenius, llt.view()) <= 4 * @as(f64, @floatFromInt(n)) * eps * try matrixNorm(.frobenius, a.view()));
         }
+    }
+}
+
+test "blocked LU and Cholesky accept a row stride that is not a multiple of the column stride" {
+    var prng = std.Random.DefaultPrng.init(19);
+    const rng = prng.random();
+    const pool = try Pool.init(testing.allocator, testing.io, 2);
+    defer pool.deinit(testing.allocator);
+    var ws = try Gemm.Workspace.init(testing.allocator, 2);
+    defer ws.deinit(testing.allocator);
+    const n = 100;
+    var spd = try spdMatrix(rng, n);
+    defer spd.deinit(testing.allocator);
+    var odd = try Tensor.init(testing.allocator, &.{ n, 2 * n - 1 });
+    defer odd.deinit(testing.allocator);
+    const a = try odd.view().slice(1, 0, 2 * n - 1, 2);
+    var copy = try Tensor.init(testing.allocator, &.{ n, n });
+    defer copy.deinit(testing.allocator);
+    var piv: [n]usize = undefined;
+    try spd.view().copyTo(a);
+    try spd.view().copyTo(copy.view());
+
+    try luFactorBlocked(testing.allocator, pool, &ws, a, &piv);
+    const lu_residual = try luResidual(copy.view(), a, &piv);
+    try spd.view().copyTo(a);
+    try choleskyBlocked(pool, &ws, a);
+    try choleskyFactor(copy.view());
+
+    try testing.expect(lu_residual <= 8 * @as(f64, @floatFromInt(n)) * eps);
+    for (0..n) |i| {
+        for (0..i + 1) |j| try testing.expectApproxEqAbs(copy.data[i * n + j], a.data[at2(a, i, j)], 1e-12);
     }
 }
 

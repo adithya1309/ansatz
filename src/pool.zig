@@ -28,6 +28,15 @@ pub fn coreMasks(buf: *[64]usize) []usize {
     return buf[0..n];
 }
 
+threadlocal var pinned_pools: usize = 0;
+threadlocal var unpinned_mask: usize = 0;
+
+fn unpinCaller() void {
+    assert(pinned_pools > 0);
+    pinned_pools -= 1;
+    if (pinned_pools == 0 and unpinned_mask != 0) _ = SetThreadAffinityMask(windows.GetCurrentThread(), unpinned_mask);
+}
+
 pub const Pool = struct {
     const Self = @This();
     const JobFn = *const fn (*const anyopaque, usize, usize) void;
@@ -44,7 +53,6 @@ pub const Pool = struct {
     job_ctx: *const anyopaque = undefined,
     job_workers: usize = 0,
     masks: []usize = &.{},
-    main_prev_mask: usize = 0,
 
     pub fn init(allocator: Allocator, io: Io, count: usize) (Allocator.Error || std.Thread.SpawnError)!*Self {
         assert(count >= 1 and count <= std.math.maxInt(u32));
@@ -63,10 +71,11 @@ pub const Pool = struct {
         if (is_windows and count <= cores.len) {
             self.masks = try allocator.alloc(usize, count);
             for (self.masks, cores[0..count]) |*m, core| m.* = core & (~core +% 1);
-            self.main_prev_mask = SetThreadAffinityMask(windows.GetCurrentThread(), self.masks[0]);
+            if (pinned_pools == 0) unpinned_mask = SetThreadAffinityMask(windows.GetCurrentThread(), self.masks[0]);
+            pinned_pools += 1;
         }
         errdefer if (is_windows and self.masks.len > 0) {
-            if (self.main_prev_mask != 0) _ = SetThreadAffinityMask(windows.GetCurrentThread(), self.main_prev_mask);
+            unpinCaller();
             allocator.free(self.masks);
         };
         var spawned: usize = 0;
@@ -80,7 +89,7 @@ pub const Pool = struct {
     pub fn deinit(self: *Self, allocator: Allocator) void {
         self.stop(self.threads.len);
         if (is_windows and self.masks.len > 0) {
-            if (self.main_prev_mask != 0) _ = SetThreadAffinityMask(windows.GetCurrentThread(), self.main_prev_mask);
+            unpinCaller();
             allocator.free(self.masks);
         }
         allocator.free(self.threads);
@@ -219,4 +228,23 @@ test "pools that fit on the physical cores pin one thread per core and restore t
         try testing.expect(m & cores[i] != 0);
     }
     pool.deinit(testing.allocator);
+}
+
+test "freeing overlapping pools in creation order restores the caller's affinity" {
+    if (!is_windows) return error.SkipZigTest;
+    var buf: [64]usize = undefined;
+    const cores = coreMasks(&buf);
+    if (cores.len < 3) return error.SkipZigTest;
+    var all: usize = 0;
+    for (cores) |c| all |= c;
+    const thread = windows.GetCurrentThread();
+    const original = SetThreadAffinityMask(thread, all);
+
+    const first = try Pool.init(testing.allocator, testing.io, 2);
+    const second = try Pool.init(testing.allocator, testing.io, 3);
+    first.deinit(testing.allocator);
+    second.deinit(testing.allocator);
+
+    const after = SetThreadAffinityMask(thread, original);
+    try testing.expectEqual(all, after);
 }

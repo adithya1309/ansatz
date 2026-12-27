@@ -48,6 +48,13 @@ pub fn Dual(comptime T: type) type {
         fn tSqrt(a: T) T {
             return if (base) @sqrt(a) else a.sqrt();
         }
+        fn tIsZero(a: T) bool {
+            return if (base) a == 0 else a.isZero();
+        }
+
+        fn isZero(a: Self) bool {
+            return tIsZero(a.val) and tIsZero(a.eps);
+        }
 
         pub fn constant(c: f64) Self {
             return .{ .val = lift(c), .eps = lift(0) };
@@ -79,7 +86,7 @@ pub fn Dual(comptime T: type) type {
         }
 
         pub fn pow(a: Self, p: f64) Self {
-            return .{ .val = tPow(a.val, p), .eps = tMul(a.eps, tScale(tPow(a.val, p - 1), p)) };
+            return .{ .val = tPow(a.val, p), .eps = if (tIsZero(a.eps)) a.eps else tMul(a.eps, tScale(tPow(a.val, p - 1), p)) };
         }
 
         pub fn exp(a: Self) Self {
@@ -88,7 +95,7 @@ pub fn Dual(comptime T: type) type {
         }
 
         pub fn log(a: Self) Self {
-            return .{ .val = tLog(a.val), .eps = tDiv(a.eps, a.val) };
+            return .{ .val = tLog(a.val), .eps = if (tIsZero(a.eps)) a.eps else tDiv(a.eps, a.val) };
         }
 
         pub fn sin(a: Self) Self {
@@ -101,7 +108,7 @@ pub fn Dual(comptime T: type) type {
 
         pub fn sqrt(a: Self) Self {
             const s = tSqrt(a.val);
-            return .{ .val = s, .eps = tDiv(a.eps, tScale(s, 2)) };
+            return .{ .val = s, .eps = if (tIsZero(a.eps)) a.eps else tDiv(a.eps, tScale(s, 2)) };
         }
     };
 }
@@ -216,6 +223,29 @@ test "nested duals give second derivatives" {
     try testing.expectApproxEqRel(6 * x, cube.eps.eps, 1e-14);
     try testing.expectApproxEqRel(6 * x, cube_pow.eps.eps, 1e-14);
     try testing.expectApproxEqRel(-@sin(x), s.eps.eps, 1e-14);
+}
+
+test "an untouched input at zero leaves sqrt, log and pow derivatives finite" {
+    const Sum = struct {
+        fn eval(_: @This(), comptime T: type, x: []const T) T {
+            const y = x[1];
+            return x[0].mul(x[0]).add(y.sqrt()).add(y.pow(0.5)).add(y.pow(0)).add(y.add(T.constant(1)).log()).add(y.mul(y).log().scale(0));
+        }
+    };
+    const x = [_]f64{ 1.5, 0 };
+    var grad: [2]f64 = undefined;
+    var hess: [4]f64 = undefined;
+
+    const D = Dual(f64);
+    var seeded = [_]D{ .{ .val = 1.5, .eps = 1 }, .{ .val = 0, .eps = 0 } };
+    const first = Sum.eval(.{}, D, &seeded).eps;
+    try gradient(testing.allocator, Sum{}, &x, &grad);
+    try hessian(testing.allocator, Sum{}, &x, &hess);
+
+    try testing.expectEqual(3, first);
+    try testing.expectEqual(3, grad[0]);
+    try testing.expectEqual(2, hess[0]);
+    try testing.expect(!std.math.isFinite(grad[1]));
 }
 
 const Rosenbrock = struct {

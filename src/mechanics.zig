@@ -135,6 +135,8 @@ pub fn rk4Step(allocator: Allocator, pool: *Pool, system: anytype, q: []f64, qd:
     const tq = buf[8 * n .. 9 * n];
     const tv = buf[9 * n .. 10 * n];
     const frac = [_]f64{ 0, 0.5, 0.5, 1 };
+    // Stage 0 reads k at h = 0, and 0 * NaN from stale memory would be NaN.
+    @memset(buf[0 .. 8 * n], 0);
 
     for (0..4) |s| {
         const prev = if (s == 0) 0 else (s - 1) * n;
@@ -514,6 +516,25 @@ test "RK4 converges at fourth order on the SHO" {
         const order = std.math.log2(errs[i] / errs[i + 1]);
         try testing.expect(order > 3.9 and order < 4.1);
     }
+}
+
+test "RK4 ignores whatever the allocator's memory held" {
+    const pool = try Pool.init(testing.allocator, testing.io, 1);
+    defer pool.deinit(testing.allocator);
+    const sho = Sho{ .m = 1, .k = 1 };
+    var poisoned: [4096]u8 align(64) = undefined;
+    @memset(&poisoned, 0xff);
+    var fba = std.heap.FixedBufferAllocator.init(&poisoned);
+    var q = [_]f64{1};
+    var qd = [_]f64{0};
+    var q_ref = [_]f64{1};
+    var qd_ref = [_]f64{0};
+
+    try rk4Step(fba.allocator(), pool, sho, &q, &qd, 0.1);
+    try rk4Step(testing.allocator, pool, sho, &q_ref, &qd_ref, 0.1);
+
+    try testing.expectEqual(q_ref[0], q[0]);
+    try testing.expectEqual(qd_ref[0], qd[0]);
 }
 
 test "RK4 energy drift on the double pendulum stays bounded" {

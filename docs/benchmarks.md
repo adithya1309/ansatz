@@ -536,3 +536,21 @@ Deviations from the plan:
 - I2 gained a third option, the first-point shift, after plain one-pass showed cancellation that grows with the square of the cloud's offset.
 - A3 compares the parallel path on 8 threads with the serial path on 1 thread. A serial path ignores the pool, so its 8-thread time equals its 1-thread time.
 - NumPy `eigh` was not rerun. The M6 `linalg-numpy-t{1,8}.csv` already cover n = 64-2000 with the same NumPy and BLAS.
+
+## Code-review fixes (`ablations8-fix-*-run{1,2}.csv`)
+
+A review pass over `src/` found seven bugs. Each got a regression test that failed before the fix. Four fixes have no runtime cost and were not ablated:
+- `View.overlaps` now handles a row stride that is not a multiple of the column stride (blocked LU and Cholesky used to assert on such views). The test is still O(1) and only runs in assertions.
+- Pools that pin the caller share a per-thread count: the first saves the caller's affinity, the last freed restores it.
+- The two-norm and Frobenius norm return Inf for several infinite entries; the 1- and inf-norms return NaN for NaN entries. These functions are not used in kernels.
+
+The other three each had a real choice, tested both ways with the same rule as above. "before" is the unfixed code, kept only as a timing baseline.
+
+| # | Decision | Options | Worst-case geomean (examples), error | Kept |
+|---|---|---|---|---|
+| E5 | Eigensolver range (sums of squares underflow below about 1e-154 and overflow above 1e154) | before / scale the working copy by a power of two so max \|a_ij\| is in [0.5, 1) / scaled norms (sum of squares, with a rescaled fallback when it leaves the safe range) | Time within noise: scaled norms 0.968, before 0.960, pre-scale 0.926 (`eigh` n = 1024 at 8 threads: 203, 230, 241 ms). Same error at scale 1. Entries scaled by 1e-170 to 1e300: pre-scale 1.04-1.20 n·eps for `eigh` and 5.3-14 for Jacobi (as at scale 1); scaled norms 3032 n·eps at 1e-300 (n = 64) and `NoConvergence` for Jacobi, because the rotations themselves underflow; before 1e12-1e15 n·eps or `NoConvergence` | pre-scale: scaled norms is more than 10× less accurate and not faster |
+| A4 | RK4 stage 0, which multiplied uninitialized k by h = 0 | before / copy q and q̇ at stage 0 / zero the k buffers once | zero 0.986, copy 0.943, before 0.916, within noise: an O(n) change on an O(n³) step (N = 64: 5.8, 6.6, 7.0 ms is run-to-run noise) | zero (within noise) |
+| A5 | Dual `sqrt`, `log`, `pow` with a zero tangent at a value of 0 | unguarded / return the zero tangent without the chain-rule product | guard 0.999 vs 0.681. Gradients equal (n = 16: 1.11 vs 1.10 µs). Hessians are 1.8-2.3× faster with the guard (n = 48: 156 vs 365 µs), because nested seeding leaves most inner tangents zero and the guard skips their nested division | guard |
+
+The RK4 bug only shows up in ReleaseFast. In Debug and ReleaseSafe, `alloc` fills new memory with 0xaa, a finite value, so its regression test fails only under `zig build test -Doptimize=ReleaseFast`, which was run for this change.
+

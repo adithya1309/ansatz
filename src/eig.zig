@@ -118,6 +118,20 @@ fn sweep(pool: *Pool, a: []f64, vt: []f64, n: usize, tau: f64, players: []usize,
     }
 }
 
+// Scales by a power of two so max |x| is in [0.5, 1): exact, and squares neither underflow nor overflow; E5 in docs/benchmarks.md.
+fn scaleToUnit(x: []f64) error{NoConvergence}!i32 {
+    var amax: f64 = 0;
+    for (x) |xi| {
+        if (!std.math.isFinite(xi)) return error.NoConvergence;
+        amax = @max(amax, @abs(xi));
+    }
+    if (amax == 0) return 0;
+    const exponent = std.math.frexp(amax).exponent;
+    const s = std.math.ldexp(@as(f64, 1), -exponent);
+    for (x) |*xi| xi.* *= s;
+    return exponent;
+}
+
 fn checkEigh(n: usize, w: View, v: View) error{ShapeMismatch}!void {
     if (w.rank != 1 or w.shape[0] != n or v.rank != 2 or v.shape[0] != n or v.shape[1] != n) return error.ShapeMismatch;
     assert(w.isWritable() and v.isWritable());
@@ -141,10 +155,10 @@ pub fn eighJacobi(allocator: Allocator, pool: *Pool, a: View, w: View, v: View) 
     }
     @memset(vt, 0);
     for (0..n) |i| vt[i * n + i] = 1;
+    const exponent = try scaleToUnit(d);
     var norm: f64 = 0;
     for (d) |x| norm += x * x;
     norm = @sqrt(norm);
-    if (!std.math.isFinite(norm)) return error.NoConvergence;
     const tau = eps * norm / @as(f64, @floatFromInt(@max(n, 1)));
     const m = n + n % 2;
     const players = try allocator.alloc(usize, m);
@@ -169,7 +183,8 @@ pub fn eighJacobi(allocator: Allocator, pool: *Pool, a: View, w: View, v: View) 
     };
     const diag = try allocator.alloc(f64, n);
     defer allocator.free(diag);
-    for (diag, 0..) |*x, i| x.* = d[i * n + i];
+    const unscale = std.math.ldexp(@as(f64, 1), exponent);
+    for (diag, 0..) |*x, i| x.* = d[i * n + i] * unscale;
     std.mem.sort(usize, players[0..n], @as([]const f64, diag), Diag.less);
     for (players[0..n], 0..) |src, j| {
         w.data[w.offset + j * w.strides[0]] = diag[src];
@@ -303,15 +318,13 @@ fn eighBlock(comptime nb: usize, allocator: Allocator, pool: *Pool, ws: *const l
     const cs = std.mem.bytesAsSlice([2]f64, std.mem.sliceAsBytes(work[2 * n * n + 4 * n ..][0 .. 2 * n]));
     const extra = try allocator.alloc(f64, if (n > 2 * nb) 4 * n * nb + 2 * nb * nb + 2 * nb else 0);
     defer allocator.free(extra);
-    var norm: f64 = 0;
     for (0..n) |i| {
         for (0..i + 1) |j| {
             h[i * n + j] = a.data[at2(a, i, j)];
             h[j * n + i] = h[i * n + j];
-            norm += (if (i == j) @as(f64, 1) else 2) * h[i * n + j] * h[i * n + j];
         }
     }
-    if (!std.math.isFinite(norm)) return error.NoConvergence;
+    const exponent = try scaleToUnit(h);
 
     var k0: usize = 0;
     if (n > 2 * nb) {
@@ -512,8 +525,9 @@ fn eighBlock(comptime nb: usize, allocator: Allocator, pool: *Pool, ws: *const l
         }
     };
     std.mem.sort(usize, order, @as([]const f64, d), Diag.less);
+    const unscale = std.math.ldexp(@as(f64, 1), exponent);
     for (order, 0..) |src, j| {
-        w.data[w.offset + j * w.strides[0]] = d[src];
+        w.data[w.offset + j * w.strides[0]] = d[src] * unscale;
         for (0..n) |i| v.data[at2(v, i, j)] = zt[src * n + i];
     }
 }
@@ -611,6 +625,34 @@ test "both solvers give a small residual and orthonormal vectors for every pool 
 
                 try testing.expect(try eigenError(a.view(), w.view(), v.view()) <= 8);
                 for (1..n) |i| try testing.expect(w.data[i - 1] <= w.data[i]);
+            }
+        }
+    }
+}
+
+test "both solvers are accurate on matrices scaled near underflow and overflow" {
+    inline for (.{ Solver.jacobi, Solver.tridiagonal }) |solver| {
+        var prng = std.Random.DefaultPrng.init(63);
+        const pool = try Pool.init(testing.allocator, testing.io, 2);
+        defer pool.deinit(testing.allocator);
+        var ws = try linalg.Gemm.Workspace.init(testing.allocator, pool.size());
+        defer ws.deinit(testing.allocator);
+        for ([_]usize{ 3, 150 }) |n| {
+            var a = try randomSymmetric(prng.random(), n);
+            defer a.deinit(testing.allocator);
+            var scaled = try Tensor.init(testing.allocator, &.{ n, n });
+            defer scaled.deinit(testing.allocator);
+            var w = try Tensor.init(testing.allocator, &.{n});
+            defer w.deinit(testing.allocator);
+            var v = try Tensor.init(testing.allocator, &.{ n, n });
+            defer v.deinit(testing.allocator);
+            for ([_]f64{ 1e-170, 1e-300, 1e200, 1e300 }) |s| {
+                for (scaled.data, a.data) |*y, x| y.* = s * x;
+
+                try solveEigh(solver, pool, &ws, scaled.view(), w.view(), v.view());
+
+                for (w.data) |*x| x.* /= s;
+                try testing.expect(try eigenError(a.view(), w.view(), v.view()) <= 16);
             }
         }
     }
