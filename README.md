@@ -1,71 +1,134 @@
-# tensr
+# tensr: a CPU tensor engine for Lagrangian mechanics, written from scratch in Zig
 
-A CPU tensor engine written in Zig from first principles: strided tensor views, reference and SIMD/blocked/threaded kernels, numerical linear algebra, and forward-mode AD. Automatic Lagrangian dynamics serves as the validation demo. See [docs/spec.md](docs/spec.md) for scope and milestones.
+## Abstract
 
-Status: Milestone 4 (kernel engine, single-threaded) done. The packed GEMM reaches 73-83% of measured single-core FMA peak and is within noise of single-threaded OpenBLAS from 128³ up. SIMD elementwise ops and reductions run 3.5-50× faster than the scalar reference kernels (1.5× for transcendentals, which stay scalar). `tensordot` reaches 0.79-1.12× of NumPy. See [docs/benchmarks.md](docs/benchmarks.md). Milestone 5 (parallel execution) is next.
+tensr is a numerical computing engine I built to connect two things: analytical mechanics and the low-level computing underneath it. The engine has four layers:
+- strided f64 tensors
+- SIMD, cache-blocked and multithreaded kernels
+- dense linear algebra: matrix multiply, LU, Cholesky and two symmetric eigensolvers
+- forward-mode automatic differentiation, which turns a Lagrangian L(q, q̇) into equations of motion, normal modes and inertia tensors
 
-## Toolchain
+It uses only the Zig standard library. On a Ryzen 9 8945HS laptop, the matrix multiply runs within noise of OpenBLAS on one thread and reaches 365 GFLOP/s on eight. The symmetric eigensolver beats NumPy up to n = 1024 on 8 threads, and the oscillator-chain normal modes match their analytic values to within a fraction of N·eps. About 70 design decisions were each measured with and without the change before being kept. I did not write the code myself: it was written by Claude Code under my direction. My next step is to take it apart and rewrite it from scratch.
 
-Zig **0.17.1** is pinned (`build.zig.zon` `.minimum_zig_version`).
+## 1. Motivation
 
-- Windows x86_64 zip: `https://ziglang.org/download/0.17.1/zig-x86_64-windows-0.17.1.zip`
+I took an analytical mechanics class that I thoroughly enjoyed, and I wanted to take a first step into computational physics.
+
+Two things pulled me toward this project. The first is matrices. I am not confident in linear algebra, but I am interested in it, especially in objects like the inertia tensor, where a matrix describes something physical about how a body rotates. Building the linear algebra myself, rather than calling a library, seemed like the way to actually understand it: what an eigenvector of the inertia tensor means, what it costs to solve M q̈ = f, and why some algorithms are accurate and others are not.
+
+The second is systems programming. I wanted to learn low-level design at the same time: memory layout, caches, SIMD, threads. Zig suited this because nothing is hidden. Memory is allocated explicitly, vectors are a language type, and there is no runtime between the code and the machine.
+
+The Lagrangian formulation ties the two together. If a program can differentiate L, it can derive a system's equations of motion by itself. Getting from that idea to a working simulation runs through automatic differentiation, linear solves, eigenvalue problems, and the work of making all of them fast.
+
+## 2. System overview
+
+| Layer | Contents | Source |
+|---|---|---|
+| Tensors | f64, row-major, strided views with broadcasting, slicing and transposes; rank up to 8 with metadata stored inline | `src/tensor.zig` |
+| Kernels | elementwise ops and reductions, each with a scalar reference and a SIMD fast path; `tensordot` | `src/ops.zig` |
+| Matrix multiply | a ladder from naive loops to a GotoBLAS-style packed kernel with an 8×24 register tile; parallel over rows of C | `src/gemm.zig` |
+| Threads | persistent fork-join pool that spins, then sleeps on a futex; on Windows, one thread pinned per physical core | `src/pool.zig` |
+| Linear algebra | blocked LU with partial pivoting, Cholesky, triangular solves, all built on the packed multiply | `src/linalg.zig` |
+| Eigensolvers | blocked Householder tridiagonalization plus implicit QL; parallel Jacobi as the reference; the generalized problem A x = λ B x | `src/eig.zig` |
+| Differentiation | `Dual(T)` numbers; nesting them gives exact second derivatives | `src/dual.zig` |
+| Mechanics | accelerations from any Lagrangian, RK4, linearization, normal modes, N-link pendulum chain, point-cloud inertia | `src/mechanics.zig` |
+
+The engine is about 6,200 lines of Zig with 121 tests. The API contracts (shapes, errors, aliasing rules and error bounds) are in [docs/contracts.md](docs/contracts.md). The spec and milestones are in [docs/spec.md](docs/spec.md).
+
+## 3. Method
+
+The work followed seven milestones:
+1. tensor core
+2. reference operations
+3. dual numbers and Lagrangian dynamics
+4. kernel engine
+5. parallel execution
+6. blocked linear algebra
+7. applications
+
+Each milestone was planned, built, tested and reviewed before the next began. Four rules held throughout.
+
+**Every design decision is measured both ways.** Tile sizes, blocking, threading strategy, algorithm choice, even how to center a sum: each option was implemented and benchmarked over two runs on two CPU targets (native AVX-512, and AVX2 via `-Dcpu=x86_64_v3`). Options were compared by the geometric mean of their worst-case times relative to the best. Gaps under 3% count as noise. For decisions that affect accuracy, the error is recorded as a multiple of n·eps, and an option with more than 10× the error loses unless it is over 20% faster. Losing code is deleted. Each decision's data is in `benchmarks/results/` (169 CSVs), and its reasoning is in [docs/benchmarks.md](docs/benchmarks.md).
+
+**Every fast kernel keeps a slow reference.** Each SIMD, blocked or threaded kernel must agree with a plain scalar version within a documented bound. Where the arithmetic allows it, the bound is bitwise equality: for example, the parallel matrix multiply equals the serial one for every thread count.
+
+**The tests are checked too.** Kernels were broken on purpose (a wrong sign, a wrong index, a skipped step) to confirm that a test catches each break. Every allocating function is also run under an allocator that fails at each allocation in turn, to check that nothing leaks.
+
+**No performance claim without a reproducible benchmark.** Each number is a median with its interquartile range. Each CSV header records the build, the CPU target and the power state, and every run was on AC power with the laptop kept awake.
+
+## 4. Results
+
+All numbers are f64 on a Ryzen 9 8945HS (Zen 4, 8 cores, 16 threads), Windows 11, Zig 0.17.1 ReleaseFast. The comparison is NumPy 2.5.5 with OpenBLAS 0.3.34. Runs of the same configuration differ by up to about 10%, so smaller differences are not claimed.
+
+### 4.1 Kernels
+
+| Operation | Result |
+|---|---|
+| Matrix multiply, 1 thread | 60-66 GFLOP/s, 73-83% of the measured FMA peak; 0.93-1.05× OpenBLAS from 128³ up |
+| Matrix multiply, 8 threads | 365 GFLOP/s at 2048³; 34-60% ahead of OpenBLAS at 256³ and 2048³, behind on short-wide shapes |
+| Elementwise ops | `add` and `mul` match NumPy from 10⁵ elements; ahead on `sqrt` and `sum`; 2.7× slower on `exp`, which still calls scalar libm |
+| `tensordot` | 0.79-1.12× NumPy |
+
+### 4.2 Linear algebra
+
+| Operation | Result |
+|---|---|
+| Linear solve | ahead of NumPy on 8 threads at every size measured; mixed at 1 thread |
+| Cholesky | ahead of NumPy at 1 and 8 threads |
+| LU scaling | only 2.5× from 1 to 8 threads at n = 4096, because the panel factorization is serial |
+| Symmetric eigensolver | about 1·n·eps error from n = 64 to 2000; faster than NumPy on 8 threads up to n = 1024 (131 vs 158 ms), 3× slower at n = 2000 |
+
+The eigensolver loses at large n because every QL sweep streams the eigenvector matrix through memory. LAPACK uses divide and conquer there instead, which moves that work into matrix multiplies.
+
+### 4.3 Physics
+
+| Experiment | Result |
+|---|---|
+| Double pendulum, RK4, 20 s | energy drift 1.7e-4, 1.1e-8 and 1.1e-12 at dt = 1e-2, 1e-3 and 1e-4: about 10⁴ less per 10× smaller step, as fourth order predicts |
+| Oscillator chain, N = 2000 | normal modes in 1.4 s on 8 threads; every frequency within 0.25·N·eps·ω_max of 2√(k/m)·sin(kπ/(2(N+1))), every mode shape within 5e-14 of the analytic one |
+| N-link pendulum chain | cost per RK4 step grows as N^2.97 (predicted: N³); 64 ms per step at N = 256 on 8 threads |
+| Inertia from point clouds | 10⁷ points in 6.8 ms (47 GB/s); Monte Carlo cubes, spheres and cylinders converge to their textbook tensors at 1/√N |
+
+The equations of motion are never written by hand. `accelerations` builds the mass matrix M = ∂²L/∂q̇² and the force terms from nested dual numbers, then solves M q̈ = ∂L/∂q - (∂²L/∂q̇∂q) q̇ by Cholesky. The pendulum-chain tests check that a 1-link and a 2-link chain reproduce the hand-derived pendulum and double pendulum.
+
+## 5. Limitations
+
+This is a learning prototype, not a library. It is f64 only, CPU only, and tested on one Windows laptop. The main known gaps:
+- the eigensolver trails divide and conquer at large n
+- LU and Cholesky scale poorly past a few threads
+- there are no vectorized transcendentals
+- the 2048³ multiply levels off at 62-70% of the 8-thread peak for reasons I have not profiled
+
+RK4 is not symplectic, so energy drifts over long runs. The drift is small at the step sizes tested, which is why I did not add a symplectic integrator.
+
+## 6. How this was built
+
+I did not write this code. It was written by [Claude Code](https://claude.com/claude-code), Anthropic's coding agent, working under my direction. I set the goals and scope, chose between the options it laid out at each milestone, required that every design decision be measured both ways, and reviewed each milestone before the next.
+
+Claude Code was a very useful tool in three ways:
+- **Testing decisions.** Measuring every decision with and without the change is a lot of work by hand. Claude Code wrote each variant, ran the benchmark rounds, analyzed the results and deleted the losers. That made it practical to settle about 70 decisions with data instead of guesses.
+- **Research.** It found and explained the standard algorithms (GotoBLAS packing, blocked Householder reduction, implicit QL with a Wilkinson shift, nested dual numbers) and how LAPACK and OpenBLAS approach the same problems.
+- **Review.** A final review pass found seven real bugs, among them an eigensolver that silently lost accuracy on matrices with very small or very large entries. Each fix came with a test that failed before it.
+
+Because I did not write it, I do not yet understand all of it. My next step is to take tensr apart and write it again from scratch myself, using this version as the reference to check my own against.
+
+## 7. Reproducing
+
+Zig 0.17.1 is required (pinned in `build.zig.zon`):
+- Windows x86_64 download: `https://ziglang.org/download/0.17.1/zig-x86_64-windows-0.17.1.zip`
 - SHA256: `b03f477a1943673e02aca0f570e8030dffd536ce1f45cbc4d3326ec31159562e`
 
-## Build and test
-
 ```powershell
-zig build test
+zig build test                                   # Debug
 zig build test -Doptimize=ReleaseSafe
+zig build test -Dcpu=x86_64_v3                   # AVX2 code paths
 zig fmt --check .
-zig build demo -Doptimize=ReleaseSafe
-zig build bench -Doptimize=ReleaseFast -- roofline|matmul|tiles|elementwise|contract|parallel|gemm_parallel|all
+zig build demo -Doptimize=ReleaseSafe            # double pendulum energy drift
+zig build bench -Doptimize=ReleaseFast -- all    # or one suite: roofline, matmul, tiles, elementwise,
+                                                 # contract, parallel, gemm_parallel, linalg, apps
 uv run --with numpy python benchmarks/numpy_matmul.py
 uv run --with numpy python benchmarks/numpy_elementwise.py
+uv run --with numpy python benchmarks/numpy_linalg.py 8
 ```
 
-## Contracts
-
-- `Tensor` owns a 64-byte-aligned contiguous buffer. Free it with `deinit(allocator)` using the same allocator.
-- `View` never owns memory. It is valid only while its backing storage (a `Tensor` or a caller slice passed to `View.fromSlice`) is alive.
-- View operations (`slice`, `select`, `permute`, `transpose`, `reshape`, `merge`, `broadcastTo`) change metadata only and never allocate. `reshape` needs a contiguous view; otherwise call `clone` first. `merge(groups)` collapses each run of adjacent axes into one axis and returns `NotContiguous` when a run's strides do not allow it.
-- Allocators are passed in, never stored.
-- Invalid shapes, axes or ranges return errors: `RankTooLarge`, `Overflow`, `ShapeMismatch`, `InvalidAxis`, `InvalidSlice`, `NotContiguous`, `OutOfMemory`.
-- Programmer errors are assertions, checked in Debug and ReleaseSafe: an out-of-bounds element or `select` index, writing to a broadcast view, or a `copyTo` destination whose address range overlaps the source (an exact same-layout alias is allowed and does nothing).
-- `ops` and `linalg` functions write into a caller-supplied output. The `*Alloc` variants and `linalg.solve`/`identity`/`diag` return a new `Tensor`.
-- Elementwise `binary`/`unary` broadcast their inputs to the output's shape. The output may be exactly an input (in-place); any other overlap with an input is an assertion. Reductions, `dot`/`outer`/`matvec`/`matmul`, `luSolve`, the triangular solves and the eigensolvers require outputs that don't overlap their inputs at all. Two rank-2 views of the same strided matrix (row or column blocks, including transposed views) are compared exactly by their rectangles, so disjoint blocks of one matrix may be passed together. Any other pair is compared by address range, which is conservative.
-- Elementwise `binary`/`unary` take a flat `@Vector` path when every operand is contiguous and otherwise loop along the last axis. Their results are bitwise equal to `binaryReference`/`unaryReference` on every layout. `exp`, `log`, `sin`, `cos` and `pow` call scalar math per element.
-- `reduce` on a contiguous input uses vector kernels: `sum`/`mean` sum pairwise over 1024-element blocks with 4 vector accumulators, so the order differs from `reduceReference`. The error is at most `(ceil(log2 n) + 1024)·eps·Σ|x|`. `prod` multiplies 64 fixed chunks in order (above 65536 elements) and stays within `2·n·eps·|p|` of the reference. `min`/`max` equal the reference in value, but on a tie between +0 and -0 the sign may differ. Non-contiguous inputs use the reference path.
-- `copyTo` (and so `clone`) copies with one `@memcpy` when both views are contiguous, and otherwise row by row along the last axis. The result is identical to `copyToReference`.
-- `Pool.init(allocator, io, count)` starts `count - 1` worker threads; the calling thread is worker 0. `run(workers, ctx, f)` calls `f(ctx, i, workers)` once for each `i < workers` and returns when all calls are done. It does not allocate, must not be called from inside a job (assertion), and one pool serves one caller thread at a time. `deinit(allocator)` joins the workers. On Windows, a pool with at most one thread per physical core pins each thread to its own core, including the calling thread, whose previous affinity `deinit` restores. Larger pools are left to the OS scheduler. Short elementwise jobs at 15-16 threads still stall now and then (docs/benchmarks.md, 5a and Q4).
-- `binaryParallel`, `unaryParallel`, `reduceParallel` and `reduceAxisParallel` take a `*Pool` and have the same arguments, errors and aliasing rules as their serial versions. Elementwise ops split the output into chunks of at least 4096 elements and run the serial kernel on each chunk, so results are bitwise equal to `binary`/`unary`. `reduceParallel` uses up to 16 workers with at least 8192 elements each. `sum`/`mean` evaluate the same pairwise tree as `reduce`, and `prod` the same 64 fixed chunks, so both are bitwise equal to `reduce` for every pool size. `min`/`max` equal `reduce` in value and, like it, return the first NaN. Non-contiguous inputs to `reduceParallel` run serially. `reduceAxisParallel` splits the output rows and is bitwise equal to `reduceAxis`.
-- `reduce(.sum)` uses pairwise summation. `min`/`max` propagate NaN. `mean`/`min`/`max` of an empty tensor return `EmptyReduction`; an empty sum is 0 and an empty product is 1.
-- `linalg.luFactor` returns `Singular` when a pivot satisfies `|pivot| <= n * eps * max|A_ij|`, measured before factoring. `solve` never forms an inverse. These unblocked kernels stay as the references for the blocked versions below.
-- `linalg.solveTriangular(comptime lower, comptime unit_diag, a, b)` overwrites `b` (n or n×m, any strides) with `A⁻¹·b`, reading only A's `lower` or upper triangle (and not its diagonal when `unit_diag`). A right-side solve `X·Lᵀ = B` is the same call with `b` as the transposed view of X. `solveTriangularBlocked(lower, unit_diag, pool, ws, a, b)` has the same contract and splits A into 64-row blocks, with the off-diagonal updates through `matmulSubParallel`. A single right-hand side, or n ≤ 64, uses the unblocked kernel split over columns. Both meet `|A·X - B| <= 4·n·eps·|A|·|X|` (inf norms, tested).
-- `linalg.luFactorBlocked(allocator, pool, ws, a, piv)` has the `luFactor` contract (same pivot convention, `Singular` tolerance and `ShapeMismatch` cases) plus `OutOfMemory`. It is right-looking with block size `clamp(n/16, 64, 256)`. Each panel is copied into a column-contiguous buffer of n × block elements, factored recursively down to single columns, and copied back; the trailing update goes through `matmulSubParallel`. Rounding and, on near-ties, pivot choice differ from `luFactor`; `|PA - LU|_F <= 8·n·eps·|A|_F` is tested. On an error, `a` and `piv` are unspecified.
-- `linalg.solveBlocked(allocator, pool, ws, a, b)` has the `solve` contract (a new `Tensor` for a vector or matrix right-hand side) on top of `luFactorBlocked` and two blocked triangular solves. The tested bound is `|Ax - b|_inf <= 8·n·eps·|A|_inf·|x|_inf`.
-- `linalg.choleskyFactor(a)` (reference, unblocked) and `choleskyBlocked(pool, ws, a)` overwrite the lower triangle of a symmetric positive definite `a` with L, where A = L·Lᵀ, reading only the lower triangle and leaving the upper triangle untouched. A non-positive pivot returns `NotPositiveDefinite` (contents then unspecified). `choleskyBlocked` uses 64-column blocks, with the trailing update split into recursive GEMMs below the diagonal and dot products on 32×32 diagonal leaves. `|A - L·Lᵀ|_F <= 4·n·eps·|A|_F` is tested for both.
-- `gemm.Packed(cfg).matmulSub(ws, a, b, c)` and `matmulSubParallel(pool, ws, a, b, c)` compute `C -= A·B` with the `matmul`/`matmulParallel` contracts. They pack -A, an exact negation, so for k ≤ kc the result is bitwise equal to `matmul` followed by a subtract, and parallel is bitwise equal to serial.
-- `eig.eigh(allocator, pool, ws, a, w, v)` follows `numpy.linalg.eigh` with `UPLO='L'`: it reads only the lower triangle of `a` and writes ascending eigenvalues to `w` (length n) and orthonormal eigenvectors as the columns of `v` (n×n, any strides). It reduces A to tridiagonal form with Householder reflectors (64-column panels whose rank-2k trailing updates go through `matmulSubParallel`), forms Q with blocks of 64 reflectors applied by GEMM, then runs implicit QL with a Wilkinson shift, applying the rotations to Q (one rotation at a time on a 1-thread pool, per sweep across column strips otherwise). More than 30 QL iterations for one eigenvalue, or a non-finite input, returns `NoConvergence`. The residual and orthogonality errors (Frobenius) are about 1·n·eps from n = 64 to 2000 (tested at 8·n·eps). `ws` needs at least `pool.size()` slots.
-- `eig.eighJacobi(allocator, pool, a, w, v)` is the reference with the same contract (no workspace). It uses cyclic Jacobi with parallel round-robin ordering, skipping rotations with `|a_pq| <= eps·|A|_F/n`, and stops when the off-diagonal Frobenius norm is at most `eps·|A|_F`. More than 50 sweeps, or a non-finite input, returns `NoConvergence`. The residual and orthogonality errors (Frobenius) grow with n: about 4·n·eps at n = 40 (tested at 8·n·eps up to n = 41) and about 39·n·eps at n = 1024 (benchmarks).
-- `eig.eighGeneralized(allocator, pool, ws, a, b, w, v)` solves A·x = λ·B·x for symmetric A and symmetric positive definite B, reading the lower triangles. It factors B = L·Lᵀ with `choleskyBlocked`, forms C = L⁻¹·A·L⁻ᵀ with two blocked triangular solves, runs `eigh` on C and maps the eigenvectors back with X = L⁻ᵀ·Y, so `XᵀBX = I`. An indefinite B returns `NotPositiveDefinite`. Both eigensolvers allocate their working copies from `allocator`.
-- `Dual(T)` is forward-mode AD for `T = f64` or a nested `Dual`. `Dual(Dual(f64))` gives exact second derivatives. Constant exponents only for `pow`.
-- AD helpers (`gradient`, `jacobian`, `hessian`) take any value with `eval(self, comptime S: type, x: []const S) S` (Jacobian: `eval(self, comptime S, x, y: []S) void`) and write row-major results into caller slices.
-- A mechanical system is any value with `lagrangian(self, comptime S: type, q: []const S, qd: []const S) S`, with no explicit time dependence. `mechanics.accelerations(allocator, pool, system, q, qd, qdd)` solves M qdd = dL/dq - (d2L/dqd dq) qd. With nested duals it forms the upper triangle of M = d2L/dqd2 (n(n+1)/2 evaluations) and each row's mixed term through one directional seed (n evaluations), then gets dL/dq from n single-dual evaluations: about n^2/2 Lagrangian evaluations in all. Rows are split cyclically over `min(pool.size(), n)` workers, and M is solved by Cholesky. A mass matrix that is not positive definite returns `NotPositiveDefinite`. `rk4Step(allocator, pool, system, q, qd, dt)` takes four such steps. `accelerationsReference(allocator, system, q, qd, qdd)` keeps the original 2n^2-evaluation LU path (singular M returns `Singular`) and agrees within 1e-12 relative on the test systems.
-- `mechanics.linearize(allocator, system, q0, mass, stiffness)` writes M = d2L/dqd2 and K = -d2L/dq2 at (q0, qd = 0) into n×n views (any strides, no overlap), with n(n+1) nested-dual evaluations. It is meant for a natural system at an equilibrium q0, which it does not check.
-- `mechanics.normalModes(allocator, pool, ws, mass, stiffness, omega, modes)` solves K x = ω² M x with `eighGeneralized` and writes ascending ω and M-orthonormal mode columns. If the smallest λ = ω² is below `-8·n·eps·max|λ|` it returns `Unstable` (the equilibrium is not a minimum); larger negative noise is clamped to ω = 0.
-- `mechanics.PendulumChain{ .m, .l, .g }` is an n-link planar chain of equal point masses on massless rods, with angles from the downward vertical. Its Lagrangian is O(n), and n comes from `q.len`.
-- `mechanics.inertia(pool, points, masses, out)` writes the 3×3 inertia tensor about the center of mass, I = tr(S)·1 - S with S = Σ mᵢ(xᵢ - c)(xᵢ - c)ᵀ, for an n×3 `points` view and an n-vector `masses` (any strides). It makes one SIMD pass of moments about the first point, then shifts to the center of mass. The pass uses 64 fixed chunks combined in order, so the result is bitwise identical for every pool size. A negative mass, or a total mass that is not positive and finite, returns `NonPositiveMass`. `inertiaReference` is the scalar two-pass reference, and the two agree within 1e-12 relative on the tests.
-
-- `gemm.matmulIkj`, `gemm.matmulBlocked` and `gemm.Packed(cfg).matmul` share the `ops.matmul` contract (rank 2, any strides, `C = A·B`, no overlap) and match it within the dot-product bound `|C - C_ref| <= 2·k·eps·(|A|·|B|)` per element. `Packed` needs a caller-owned `Workspace` (`init(allocator, threads)`/`deinit`), reusable across calls; serial `matmul` uses one slot, so pass 1 when no pool is involved.
-- `gemm.Packed(cfg).matmulParallel(pool, ws, a, b, c)` has the `matmul` contract plus a `*Pool`, and needs a workspace with at least `pool.size()` slots. Each worker takes a contiguous range of C rows (whole micro-tile rows); B panels are packed in parallel. It uses `min(pool.size(), row tiles, 2·m·n·k / 32768)` workers and runs serially below two. For every pool size, results are bitwise equal to the serial `matmul` of the same config. Use `gemm.parallel_config` (the default with `mc = 192`), whose results are also bitwise equal to serial `Packed(default_config).matmul`, because `mc` does not change the arithmetic.
-- `ops.tensordot(allocator, ws, a, axes_a, b, axes_b)` follows `numpy.tensordot`: it contracts `axes_a[i]` with `axes_b[i]` and returns a new contiguous `Tensor` with a's free axes followed by b's. It permutes and merges the operands into one GEMM and clones an operand only when its axes cannot merge. `ws` is a caller-owned `ops.ContractWorkspace`, reusable across calls. A repeated or out-of-range axis returns `InvalidAxis`. Mismatched axis counts or contracted sizes return `ShapeMismatch`, and an output rank above 8 returns `RankTooLarge`. The result matches the naive contraction within the dot-product bound, with k the product of the contracted sizes.
-
-## Energy drift (RK4)
-
-`zig build demo -Doptimize=ReleaseSafe`: double pendulum (unit masses and lengths, g = 9.81), theta1 = theta2 = 2 rad from rest, 20 s. RK4 is not symplectic, so energy drifts; drift falls about 10^4 per 10x smaller step.
-
-| dt | steps | max \|E - E0\| / \|E0\| |
-|---|---|---|
-| 1e-2 | 2,000 | 1.7e-4 |
-| 1e-3 | 20,000 | 1.1e-8 |
-| 1e-4 | 200,000 | 1.1e-12 |
+Run benchmarks on AC power with the machine kept awake, since sleep and power-saving states corrupt long runs. Results go to `benchmarks/results/`.
