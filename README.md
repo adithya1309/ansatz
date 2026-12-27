@@ -8,7 +8,7 @@ ansatz is a numerical computing engine I built to connect two things: analytical
 - dense linear algebra: matrix multiply, LU, Cholesky and two symmetric eigensolvers
 - forward-mode automatic differentiation, which turns a Lagrangian L(q, q̇) into equations of motion, normal modes and inertia tensors
 
-It uses only the Zig standard library. On a Ryzen 9 8945HS laptop, the matrix multiply runs within noise of OpenBLAS on one thread and reaches 365 GFLOP/s on eight. The symmetric eigensolver beats NumPy up to n = 1024 on 8 threads, and the oscillator-chain normal modes match their analytic values to within a fraction of N·eps. About 70 design decisions were each measured with and without the change before being kept. I did not write the code myself: it was written by Claude Code under my direction. My next step is to take it apart and rewrite it from scratch.
+It uses only the Zig standard library. On a Ryzen 9 8945HS laptop, the matrix multiply runs within noise of OpenBLAS on one thread and reaches 365 GFLOP/s on eight. The symmetric eigensolver beats NumPy up to n = 1024 on 8 threads, and the oscillator-chain normal modes match their analytic values to within a fraction of N·eps. About 70 design decisions were each measured with and without the change before being kept. I did not write the code myself: it was written by Claude Code under my direction.
 
 ## 1. Motivation
 
@@ -20,7 +20,7 @@ The second is systems programming. I wanted to learn low-level design at the sam
 
 The Lagrangian formulation ties the two together. If a program can differentiate L, it can derive a system's equations of motion by itself. Getting from that idea to a working simulation runs through automatic differentiation, linear solves, eigenvalue problems, and the work of making all of them fast.
 
-The name comes from my analytical mechanics professor, Gabe, who used it constantly when solving oscillators and coupled oscillators: an ansatz is an educated guess at the form of a solution, which you then check. It fits twice. The oscillator-chain normal modes in this project are checked against exactly that kind of guess, and this whole version is my ansatz too, a first attempt that I am going to take apart and rebuild.
+The name comes from my analytical mechanics professor, Gabe, who used it constantly when solving oscillators and coupled oscillators: an ansatz is an educated guess at the form of a solution, which you then check. The oscillator-chain normal modes in this project are checked against exactly that kind of guess.
 
 ## 2. System overview
 
@@ -111,8 +111,6 @@ Claude Code was a very useful tool in three ways:
 - **Testing decisions.** Measuring every decision with and without the change is a lot of work by hand. Claude Code wrote each variant, ran the benchmark rounds, analyzed the results and deleted the losers. That made it practical to settle about 70 decisions with data instead of guesses.
 - **Research.** It found and explained the standard algorithms (GotoBLAS packing, blocked Householder reduction, implicit QL with a Wilkinson shift, nested dual numbers) and how LAPACK and OpenBLAS approach the same problems.
 - **Review.** A final review pass found seven real bugs, among them an eigensolver that silently lost accuracy on matrices with very small or very large entries. Each fix came with a test that failed before it.
-
-Because I did not write it, I do not yet understand all of it. My next step is to take ansatz apart and write it again from scratch myself, using this version as the reference to check my own against.
 
 ## 7. Reproducing
 
