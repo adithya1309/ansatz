@@ -1,6 +1,6 @@
 # Contracts
 
-The API contracts of tensr: shapes, strides, errors, aliasing rules and tested error bounds. User-facing problems (bad shapes, singular matrices, allocation failure) return errors. Programmer bugs (overlapping outputs, misuse of a pool) are assertions, checked in Debug and ReleaseSafe builds.
+The API contracts of ansatz: shapes, strides, errors, aliasing rules and tested error bounds. User-facing problems (bad shapes, singular matrices, allocation failure) return errors. Programmer bugs (overlapping outputs, misuse of a pool) are assertions, checked in Debug and ReleaseSafe builds.
 
 - `Tensor` owns a 64-byte-aligned contiguous buffer. Free it with `deinit(allocator)` using the same allocator.
 - `View` never owns memory. It is valid only while its backing storage (a `Tensor` or a caller slice passed to `View.fromSlice`) is alive.

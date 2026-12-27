@@ -67,7 +67,7 @@ No consistent winner: most sizes are within noise, AVX-512 is ahead at 2048³ (+
 
 NumPy 2.5.5 with scipy-openblas 0.3.34, `OPENBLAS_NUM_THREADS=1`.
 
-| m×n×k | NumPy | tensr packed | tensr / NumPy |
+| m×n×k | NumPy | ansatz packed | ansatz / NumPy |
 |---|---|---|---|
 | 64³ | 65.1 | 47.8 | 0.73 |
 | 128³ | 60.8 | 57.7 | 0.95 |
@@ -78,7 +78,7 @@ NumPy 2.5.5 with scipy-openblas 0.3.34, `OPENBLAS_NUM_THREADS=1`.
 | 4096×256×256 | 55.5 | 58.4 | 1.05 |
 | 2048×2048×64 | 56.3 | 40.6 | 0.72 |
 
-tensr is within noise of OpenBLAS (0.93-1.05) from 128³ upward. It trails by about 27% on small matrices (64³) and on the k = 64 shape, where OpenBLAS's hand-written kernels and packing routines have less fixed overhead.
+ansatz is within noise of OpenBLAS (0.93-1.05) from 128³ upward. It trails by about 27% on small matrices (64³) and on the k = 64 shape, where OpenBLAS's hand-written kernels and packing routines have less fixed overhead.
 
 ## Tile sweep (D9, `tiles-*-run{1,2}.csv`)
 
@@ -141,7 +141,7 @@ The AVX2 build (`elementwise-x86_64_v3.csv`) gives the same picture within noise
 
 ## Comparison with NumPy at 1 thread (`elementwise-numpy.csv`)
 
-tensr fast path vs NumPy 2.5.5 in GB/s (the ratio is tensr / NumPy):
+ansatz fast path vs NumPy 2.5.5 in GB/s (the ratio is ansatz / NumPy):
 
 | Kernel | n = 10³ | n = 10⁵ | n = 10⁷ |
 |---|---|---|---|
@@ -155,16 +155,16 @@ tensr fast path vs NumPy 2.5.5 in GB/s (the ratio is tensr / NumPy):
 | add, broadcast | | 26.5 vs 23.7 (1.1) | 13.9 vs 17.4 (0.80) |
 
 - At n = 10³, NumPy's Python call overhead of about 1 µs dominates, so those ratios measure dispatch cost, not kernels.
-- From 10⁵ up, add and mul match NumPy. tensr wins on sqrt, on sum (NumPy's sum runs at 45 GB/s in cache) and on transposed inputs.
-- tensr loses on `exp` by about 2.7×. NumPy dispatches a vectorized exp, while tensr calls scalar libm. That gap is what the deferred vector transcendentals could recover.
-- tensr loses on `max` in cache (0.38×). After the follow-up it reaches 1.28× at 10⁵.
-- At 10⁷ the broadcast add trails (0.80×). NumPy's `np.copyto` also reaches about 55 GB/s at 10⁷ elements, against about 28 GB/s for Zig's `@memcpy`. So NumPy's large streaming writes avoid something tensr pays for, likely the read-for-ownership on stores. I did not investigate this, so the two `pct_copy` columns use different ceilings and should not be compared.
+- From 10⁵ up, add and mul match NumPy. ansatz wins on sqrt, on sum (NumPy's sum runs at 45 GB/s in cache) and on transposed inputs.
+- ansatz loses on `exp` by about 2.7×. NumPy dispatches a vectorized exp, while ansatz calls scalar libm. That gap is what the deferred vector transcendentals could recover.
+- ansatz loses on `max` in cache (0.38×). After the follow-up it reaches 1.28× at 10⁵.
+- At 10⁷ the broadcast add trails (0.80×). NumPy's `np.copyto` also reaches about 55 GB/s at 10⁷ elements, against about 28 GB/s for Zig's `@memcpy`. So NumPy's large streaming writes avoid something ansatz pays for, likely the read-for-ownership on stores. I did not investigate this, so the two `pct_copy` columns use different ceilings and should not be compared.
 
 ## Contraction (`contract-*.csv`, `contract-numpy.csv`)
 
 GFLOP/s, AVX-512 build (`tensordot` takes a caller-owned workspace, per E10):
 
-| Case | Packed.matmul | tensordot | NumPy tensordot | tensr / NumPy |
+| Case | Packed.matmul | tensordot | NumPy tensordot | ansatz / NumPy |
 |---|---|---|---|---|
 | 64³ matmul | 46.0 | 45.5 | 48.6 | 0.94 |
 | 256³ matmul | 57.7 | 49.2 | 65.9 | 0.75 |
@@ -329,7 +329,7 @@ GFLOP/s on the AVX-512 build, with % of the FMA peak measured on the same thread
 
 Against NumPy (OpenBLAS 0.3.34) at the same thread count, GFLOP/s. One run each per thread count and build, so differences under about 10% are noise:
 
-| Shape | tensr, 8 threads | NumPy, 8 | tensr, 16 | NumPy, 16 |
+| Shape | ansatz, 8 threads | NumPy, 8 | ansatz, 16 | NumPy, 16 |
 |---|---|---|---|---|
 | 256³ | 364 | 227 | 361 | 205 |
 | 512³ | 424 | 432 | 425 | 399 |
@@ -339,7 +339,7 @@ Against NumPy (OpenBLAS 0.3.34) at the same thread count, GFLOP/s. One run each 
 | 256×4096×256 | 282 | 363 | 285 | 279 |
 | 2048×2048×64 | 157 | 201 | 147 | 175 |
 
-tensr matches or beats OpenBLAS on cubes, and leads by 34-60% at 256³ and at 2048³ on 8 threads. OpenBLAS is ahead on the short-wide and k = 64 shapes.
+ansatz matches or beats OpenBLAS on cubes, and leads by 34-60% at 256³ and at 2048³ on 8 threads. OpenBLAS is ahead on the short-wide and k = 64 shapes.
 
 **Caveat:** `matmulParallel` on a 1-thread pool runs the serial path with `mc = 192`. That is slower than `default_config`'s `mc = 384` on the skewed shapes (4096×256×256: 47-50 vs 56-64 GFLOP/s), because Q3 only measured 8 and 15 threads. With no pool, call `Packed(default_config).matmul`.
 
@@ -396,9 +396,9 @@ The serial panel, its copies and the row swaps limit LU and Cholesky scaling. GE
 
 ## Comparison with NumPy (`linalg-numpy-t{1,8}.csv`, scipy-openblas 0.3.34)
 
-Milliseconds. tensr numbers are from the AVX-512 build. NumPy's `solve` includes its LU, and `eigh` is LAPACK `syevd` (tridiagonal reduction plus divide and conquer).
+Milliseconds. ansatz numbers are from the AVX-512 build. NumPy's `solve` includes its LU, and `eigh` is LAPACK `syevd` (tridiagonal reduction plus divide and conquer).
 
-| Kernel | n | tensr 1t | NumPy 1t | tensr 8t | NumPy 8t |
+| Kernel | n | ansatz 1t | NumPy 1t | ansatz 8t | NumPy 8t |
 |---|---|---|---|---|---|
 | solve | 512 | 3.81 | 4.33 | 3.19 | 9.81 |
 | solve | 1024 | 33.2 | 23.8 | 17.0 | 22.5 |
@@ -411,7 +411,7 @@ Milliseconds. tensr numbers are from the AVX-512 build. NumPy's `solve` includes
 | eigh | 2000 | - | - | 61003 | 479 |
 
 - **solve:** at 1 thread, ahead of OpenBLAS at 512 and 4096, level at 2048, and 40% behind at 1024 (33 vs 24 ms). Ahead on 8 threads at every size measured.
-- **cholesky:** ahead at 1 and 8 threads. NumPy's Cholesky barely changes between 1 and 8 threads in this build (1752 vs 1661 ms at 4096), so the 8-thread gap says more about that build's `potrf` threading than about tensr.
+- **cholesky:** ahead at 1 and 8 threads. NumPy's Cholesky barely changes between 1 and 8 threads in this build (1752 vs 1661 ms at 4096), so the 8-thread gap says more about that build's `potrf` threading than about ansatz.
 - **eigh:** Jacobi is 16-127× slower, as planned. `syevd` needs about 4n³/3 flops for the reduction plus a cheap tridiagonal solve, while each Jacobi sweep costs about 3n³ and takes 8-12 sweeps. At n = 2000, A and Vᵀ are 32 MB each, well past L3, so every round-robin step streams them from memory. 61 s for the M7 oscillator chain (n ≈ 2000) works but is slow. A blocked Jacobi or tridiagonal QR is the fix (out of M6 scope).
 - **Accuracy:** factorization backward errors are 0.001-0.006 n·eps everywhere. The Jacobi error grows with n: 5.6 n·eps at n = 64, 38 at 1024 and 62 at 2000 (Frobenius norms, so a factor of about n above the per-entry error).
 

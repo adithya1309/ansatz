@@ -4,7 +4,7 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
-    const mod = b.addModule("tensr", .{
+    const mod = b.addModule("ansatz", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
@@ -20,7 +20,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("examples/double_pendulum.zig"),
             .target = target,
             .optimize = optimize,
-            .imports = &.{.{ .name = "tensr", .module = mod }},
+            .imports = &.{.{ .name = "ansatz", .module = mod }},
         }),
     });
     b.step("demo", "Print RK4 energy drift for the double pendulum").dependOn(&b.addRunArtifact(demo).step);
@@ -31,7 +31,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("benchmarks/main.zig"),
             .target = target,
             .optimize = optimize,
-            .imports = &.{.{ .name = "tensr", .module = mod }},
+            .imports = &.{.{ .name = "ansatz", .module = mod }},
         }),
     });
     const run_bench = b.addRunArtifact(bench);

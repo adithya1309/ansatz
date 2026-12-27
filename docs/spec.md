@@ -1,4 +1,4 @@
-# tensr specification
+# ansatz specification (originally named tensr)
 
 ## Context
 The original spec (from Sol 6.2) describes a Zig CPU tensor engine with AD and Lagrangian mechanics. It is ambitious and mostly sound, but it mixes two projects, has internal inconsistencies, and asks for metrics this machine can't produce. Decisions:
@@ -48,7 +48,7 @@ Each milestone must compile, pass `zig build test` in Debug and ReleaseSafe, and
 
 ## Milestone 1 implementation plan
 Files (minimal):
-- `build.zig`, `build.zig.zon`: library module `tensr`, `test` step. Check the 0.17 build API against the installed std.
+- `build.zig`, `build.zig.zon`: library module `ansatz`, `test` step. Check the 0.17 build API against the installed std.
 - `src/root.zig`: public re-exports.
 - `src/tensor.zig`: everything for M1, with inline tests. Split only if it grows unwieldy.
 - `README.md`: build/test commands and the pinned Zig version.

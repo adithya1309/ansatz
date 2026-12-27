@@ -1,11 +1,11 @@
 const std = @import("std");
 const builtin = @import("builtin");
-const tensr = @import("tensr");
+const ansatz = @import("ansatz");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
-const View = tensr.View;
-const Tensor = tensr.Tensor;
-const gemm = tensr.gemm;
+const View = ansatz.View;
+const Tensor = ansatz.Tensor;
+const gemm = ansatz.gemm;
 
 const W = gemm.vector_len;
 const V = @Vector(W, f64);
@@ -230,7 +230,7 @@ fn matmulSuite(io: Io, arena: Allocator, allocator: Allocator, rng: std.Random) 
     try writeHeader(w, io, arena, peak);
     try w.print("kernel,m,n,k,median_ns,q1_ns,q3_ns,gflops,pct_peak\n", .{});
     const shapes = [_][3]usize{ .{ 64, 64, 64 }, .{ 128, 128, 128 }, .{ 256, 256, 256 }, .{ 512, 512, 512 }, .{ 1024, 1024, 1024 }, .{ 2048, 2048, 2048 }, .{ 4096, 256, 256 }, .{ 2048, 2048, 64 } };
-    const fns = [_]struct { []const u8, KernelFn }{ .{ "naive", tensr.ops.matmul }, .{ "ikj", gemm.matmulIkj }, .{ "blocked", gemm.matmulBlocked } };
+    const fns = [_]struct { []const u8, KernelFn }{ .{ "naive", ansatz.ops.matmul }, .{ "ikj", gemm.matmulIkj }, .{ "blocked", gemm.matmulBlocked } };
     for (shapes) |s| {
         var p = try Problem.init(allocator, rng, s[0], s[1], s[2]);
         defer p.deinit(allocator);
@@ -300,7 +300,7 @@ fn tilesSuite(io: Io, arena: Allocator, allocator: Allocator, rng: std.Random) !
     try w.flush();
 }
 
-const ops = tensr.ops;
+const ops = ansatz.ops;
 
 fn BinCase(comptime op: ops.BinaryOp, comptime reference: bool) type {
     return struct {
@@ -485,7 +485,7 @@ fn contractSuite(io: Io, arena: Allocator, allocator: Allocator, rng: std.Random
     try w.flush();
 }
 
-const Pool = tensr.Pool;
+const Pool = ansatz.Pool;
 
 const EmptyJob = struct {
     pool: *Pool,
@@ -644,7 +644,7 @@ fn gemmParallelSuite(io: Io, arena: Allocator, allocator: Allocator, rng: std.Ra
     const pc = gemm.parallel_config;
     var masks_buf: [64]usize = undefined;
     try w.print("# gemm_parallel: mr={d} nr={d} mc={d} kc={d} nc={d}\n# logical_cpus: {d}\n# core_masks:", .{ pc.mr, pc.nr, pc.mc, pc.kc, pc.nc, try std.Thread.getCpuCount() });
-    for (tensr.pool.coreMasks(&masks_buf)) |m| try w.print(" 0x{x}", .{m});
+    for (ansatz.pool.coreMasks(&masks_buf)) |m| try w.print(" 0x{x}", .{m});
     try w.print("\n# threads column overrides the threads header; pct_peak is against fma_peak measured on the same thread count\n", .{});
     try w.print("kernel,threads,m,n,k,median_ns,q1_ns,q3_ns,gflops,pct_peak\n", .{});
     const shapes = [_][3]usize{ .{ 256, 256, 256 }, .{ 512, 512, 512 }, .{ 1024, 1024, 1024 }, .{ 2048, 2048, 2048 }, .{ 4096, 256, 256 }, .{ 2048, 2048, 64 }, .{ 256, 4096, 256 } };
@@ -669,8 +669,8 @@ fn gemmParallelSuite(io: Io, arena: Allocator, allocator: Allocator, rng: std.Ra
     try w.flush();
 }
 
-const linalg = tensr.linalg;
-const eig = tensr.eig;
+const linalg = ansatz.linalg;
+const eig = ansatz.eig;
 const LGemm = linalg.Gemm;
 const eps = std.math.floatEps(f64);
 
@@ -962,7 +962,7 @@ fn linalgSuite(io: Io, arena: Allocator, allocator: Allocator, rng: std.Random) 
     }
 }
 
-const mech = tensr.mechanics;
+const mech = ansatz.mechanics;
 
 fn writeAppsRow(w: *Io.Writer, kernel: []const u8, threads: usize, n: usize, s: Stats, err: f64, extra: f64) !void {
     try w.print("{s},{d},{d},{d:.0},{d:.0},{d:.0},{d:.3},{e:.3}\n", .{ kernel, threads, n, s.median, s.q1, s.q3, err, extra });

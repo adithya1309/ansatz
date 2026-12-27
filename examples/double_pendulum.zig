@@ -1,6 +1,6 @@
 const std = @import("std");
-const tensr = @import("tensr");
-const mechanics = tensr.mechanics;
+const ansatz = @import("ansatz");
+const mechanics = ansatz.mechanics;
 
 const DoublePendulum = struct {
     m1: f64,
@@ -22,7 +22,7 @@ const DoublePendulum = struct {
 
 pub fn main(init: std.process.Init) !void {
     const allocator = init.gpa;
-    const pool = try tensr.Pool.init(allocator, init.io, 1);
+    const pool = try ansatz.Pool.init(allocator, init.io, 1);
     defer pool.deinit(allocator);
     const system = DoublePendulum{ .m1 = 1, .m2 = 1, .l1 = 1, .l2 = 1, .g = 9.81 };
     const duration = 20.0;

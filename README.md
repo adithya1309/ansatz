@@ -1,8 +1,8 @@
-# tensr: a CPU tensor engine for Lagrangian mechanics, written from scratch in Zig
+# ansatz: a CPU tensor engine for Lagrangian mechanics, written from scratch in Zig
 
 ## Abstract
 
-tensr is a numerical computing engine I built to connect two things: analytical mechanics and the low-level computing underneath it. The engine has four layers:
+ansatz is a numerical computing engine I built to connect two things: analytical mechanics and the low-level computing underneath it. The engine has four layers:
 - strided f64 tensors
 - SIMD, cache-blocked and multithreaded kernels
 - dense linear algebra: matrix multiply, LU, Cholesky and two symmetric eigensolvers
@@ -19,6 +19,8 @@ Two things pulled me toward this project. The first is matrices. I am not confid
 The second is systems programming. I wanted to learn low-level design at the same time: memory layout, caches, SIMD, threads. Zig suited this because nothing is hidden. Memory is allocated explicitly, vectors are a language type, and there is no runtime between the code and the machine.
 
 The Lagrangian formulation ties the two together. If a program can differentiate L, it can derive a system's equations of motion by itself. Getting from that idea to a working simulation runs through automatic differentiation, linear solves, eigenvalue problems, and the work of making all of them fast.
+
+The name comes from my analytical mechanics professor, Gabe, who used it constantly when solving oscillators and coupled oscillators: an ansatz is an educated guess at the form of a solution, which you then check. It fits twice. The oscillator-chain normal modes in this project are checked against exactly that kind of guess, and this whole version is my ansatz too, a first attempt that I am going to take apart and rebuild.
 
 ## 2. System overview
 
@@ -110,7 +112,7 @@ Claude Code was a very useful tool in three ways:
 - **Research.** It found and explained the standard algorithms (GotoBLAS packing, blocked Householder reduction, implicit QL with a Wilkinson shift, nested dual numbers) and how LAPACK and OpenBLAS approach the same problems.
 - **Review.** A final review pass found seven real bugs, among them an eigensolver that silently lost accuracy on matrices with very small or very large entries. Each fix came with a test that failed before it.
 
-Because I did not write it, I do not yet understand all of it. My next step is to take tensr apart and write it again from scratch myself, using this version as the reference to check my own against.
+Because I did not write it, I do not yet understand all of it. My next step is to take ansatz apart and write it again from scratch myself, using this version as the reference to check my own against.
 
 ## 7. Reproducing
 
