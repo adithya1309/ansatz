@@ -20,7 +20,7 @@ The second is systems programming. I wanted to learn low-level design at the sam
 
 The Lagrangian formulation ties the two together. If a program can differentiate L, it can derive a system's equations of motion by itself. Getting from that idea to a working simulation runs through automatic differentiation, linear solves, eigenvalue problems, and the work of making all of them fast.
 
-The name comes from my analytical mechanics professor, Gabe, who used it constantly when solving oscillators and coupled oscillators: an ansatz is an educated guess at the form of a solution, which you then check. The oscillator-chain normal modes in this project are checked against exactly that kind of guess.
+The name comes from my analytical mechanics professor, who used it constantly when solving oscillators and coupled oscillators: an ansatz is an educated guess at the form of a solution, which you then check. The oscillator-chain normal modes in this project are checked against exactly that kind of guess.
 
 ## 2. System overview
 
@@ -105,7 +105,7 @@ RK4 is not symplectic, so energy drifts over long runs. The drift is small at th
 
 ## 6. How this was built
 
-I did not write this code. It was written by [Claude Code](https://claude.com/claude-code), Anthropic's coding agent, working under my direction. I set the goals and scope, chose between the options it laid out at each milestone, required that every design decision be measured both ways, and reviewed each milestone before the next.
+Claude was a very helpful tool in the production of this, [Claude Code](https://claude.com/claude-code), Anthropic's coding agent, was working under my direction. I set the goals and scope, chose between the options it laid out at each milestone, required that every design decision be measured both ways, and reviewed each milestone before the next.
 
 Claude Code was a very useful tool in three ways:
 - **Testing decisions.** Measuring every decision with and without the change is a lot of work by hand. Claude Code wrote each variant, ran the benchmark rounds, analyzed the results and deleted the losers. That made it practical to settle about 70 decisions with data instead of guesses.
