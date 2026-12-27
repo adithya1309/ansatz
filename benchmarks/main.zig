@@ -669,6 +669,299 @@ fn gemmParallelSuite(io: Io, arena: Allocator, allocator: Allocator, rng: std.Ra
     try w.flush();
 }
 
+const linalg = tensr.linalg;
+const eig = tensr.eig;
+const LGemm = linalg.Gemm;
+const eps = std.math.floatEps(f64);
+
+// |A x - b|_inf / (|A|_inf |x|_inf n eps) for a contiguous n x n A.
+fn backwardError(a: []const f64, x: []const f64, b: []const f64) f64 {
+    const n = x.len;
+    var r: f64 = 0;
+    var an: f64 = 0;
+    for (0..n) |i| {
+        var s = -b[i];
+        var sum: f64 = 0;
+        for (a[i * n ..][0..n], x) |aij, xj| {
+            s += aij * xj;
+            sum += @abs(aij);
+        }
+        r = @max(r, @abs(s));
+        an = @max(an, sum);
+    }
+    var xn: f64 = 0;
+    for (x) |v| xn = @max(xn, @abs(v));
+    return r / (an * xn * @as(f64, @floatFromInt(n)) * eps);
+}
+
+fn spdFill(allocator: Allocator, rng: std.Random, pool: *Pool, ws: *const LGemm.Workspace, a: Tensor) !void {
+    const n = a.shape[0];
+    var g = try Tensor.init(allocator, &.{ n, n });
+    defer g.deinit(allocator);
+    randomFill(g, rng, -1, 1);
+    try LGemm.matmulParallel(pool, ws, try g.view().transpose(), g.view(), a.view());
+    for (0..n) |i| a.data[i * n + i] += @floatFromInt(n);
+}
+
+const Factor = enum { lu, lu_reference, cholesky, cholesky_reference };
+
+const Square = struct {
+    n: usize,
+    src: Tensor,
+    work: Tensor,
+    piv: []usize,
+
+    fn init(allocator: Allocator, n: usize) !Square {
+        var src = try Tensor.init(allocator, &.{ n, n });
+        errdefer src.deinit(allocator);
+        var work = try Tensor.init(allocator, &.{ n, n });
+        errdefer work.deinit(allocator);
+        return .{ .n = n, .src = src, .work = work, .piv = try allocator.alloc(usize, n) };
+    }
+
+    fn deinit(self: *Square, allocator: Allocator) void {
+        self.src.deinit(allocator);
+        self.work.deinit(allocator);
+        allocator.free(self.piv);
+    }
+
+    // Backward error of one solve with the factors left in work.
+    fn factorError(self: Square, comptime kind: Factor, allocator: Allocator, rng: std.Random) !f64 {
+        const b = try allocator.alloc(f64, self.n);
+        defer allocator.free(b);
+        const x = try allocator.alloc(f64, self.n);
+        defer allocator.free(x);
+        for (b) |*v| v.* = rng.float(f64) * 2 - 1;
+        @memcpy(x, b);
+        const xv = try View.fromSlice(x, &.{self.n});
+        switch (kind) {
+            .lu, .lu_reference => try linalg.luSolve(self.work.view(), self.piv, xv),
+            .cholesky, .cholesky_reference => {
+                try linalg.solveTriangular(true, false, self.work.view(), xv);
+                try linalg.solveTriangular(false, false, try self.work.view().transpose(), xv);
+            },
+        }
+        return backwardError(self.src.data, x, b);
+    }
+};
+
+fn FactorCase(comptime kind: Factor) type {
+    return struct {
+        allocator: Allocator,
+        pool: *Pool,
+        ws: *const LGemm.Workspace,
+        p: *const Square,
+        pub fn run(self: @This()) void {
+            @memcpy(self.p.work.data, self.p.src.data);
+            const a = self.p.work.view();
+            switch (kind) {
+                .lu => linalg.luFactorBlocked(self.allocator, self.pool, self.ws, a, self.p.piv) catch unreachable,
+                .lu_reference => linalg.luFactor(a, self.p.piv) catch unreachable,
+                .cholesky => linalg.choleskyBlocked(self.pool, self.ws, a) catch unreachable,
+                .cholesky_reference => linalg.choleskyFactor(a) catch unreachable,
+            }
+            std.mem.doNotOptimizeAway(a.data.ptr);
+        }
+    };
+}
+
+const SolveCase = struct {
+    allocator: Allocator,
+    pool: *Pool,
+    ws: *const LGemm.Workspace,
+    a: View,
+    b: View,
+    pub fn run(self: SolveCase) void {
+        var x = linalg.solveBlocked(self.allocator, self.pool, self.ws, self.a, self.b) catch unreachable;
+        std.mem.doNotOptimizeAway(x.data.ptr);
+        x.deinit(self.allocator);
+    }
+};
+
+fn TrsmCase(comptime blocked: bool) type {
+    return struct {
+        pool: *Pool,
+        ws: *const LGemm.Workspace,
+        l: View,
+        src: []const f64,
+        b: View,
+        pub fn run(self: @This()) void {
+            @memcpy(self.b.data, self.src);
+            if (blocked) linalg.solveTriangularBlocked(true, false, self.pool, self.ws, self.l, self.b) catch unreachable else linalg.solveTriangular(true, false, self.l, self.b) catch unreachable;
+            std.mem.doNotOptimizeAway(self.b.data.ptr);
+        }
+    };
+}
+
+// Multi-second cases get three samples and no warm-up.
+fn measureSlow(io: Io, ctx: anytype) Stats {
+    var samples: [3]f64 = undefined;
+    for (&samples) |*s| {
+        const t = nowNs(io);
+        ctx.run();
+        s.* = nowNs(io) - t;
+    }
+    std.mem.sort(f64, &samples, {}, std.sort.asc(f64));
+    return .{ .median = samples[1], .q1 = samples[0], .q3 = samples[2] };
+}
+
+const EigProblem = struct {
+    n: usize,
+    a: Tensor,
+    b: Tensor,
+    w: Tensor,
+    v: Tensor,
+
+    fn init(allocator: Allocator, rng: std.Random, pool: *Pool, ws: *const LGemm.Workspace, n: usize) !EigProblem {
+        var a = try Tensor.init(allocator, &.{ n, n });
+        errdefer a.deinit(allocator);
+        for (0..n) |i| {
+            for (0..i + 1) |j| {
+                a.data[i * n + j] = rng.float(f64) * 2 - 1;
+                a.data[j * n + i] = a.data[i * n + j];
+            }
+        }
+        var b = try Tensor.init(allocator, &.{ n, n });
+        errdefer b.deinit(allocator);
+        try spdFill(allocator, rng, pool, ws, b);
+        var w = try Tensor.init(allocator, &.{n});
+        errdefer w.deinit(allocator);
+        return .{ .n = n, .a = a, .b = b, .w = w, .v = try Tensor.init(allocator, &.{ n, n }) };
+    }
+
+    fn deinit(self: *EigProblem, allocator: Allocator) void {
+        self.a.deinit(allocator);
+        self.b.deinit(allocator);
+        self.w.deinit(allocator);
+        self.v.deinit(allocator);
+    }
+
+    // max(||A V - B V diag(w)||_F / ((||A||_F + ||B||_F max|w|) ||V||_F), ||V^T B V - I||_F) over n eps, with B = I unless generalized.
+    fn eigenError(self: EigProblem, allocator: Allocator, pool: *Pool, ws: *const LGemm.Workspace, generalized: bool) !f64 {
+        const n = self.n;
+        var av = try Tensor.init(allocator, &.{ n, n });
+        defer av.deinit(allocator);
+        var bv = try self.v.view().clone(allocator);
+        defer bv.deinit(allocator);
+        var g = try Tensor.init(allocator, &.{ n, n });
+        defer g.deinit(allocator);
+        try LGemm.matmulParallel(pool, ws, self.a.view(), self.v.view(), av.view());
+        if (generalized) try LGemm.matmulParallel(pool, ws, self.b.view(), self.v.view(), bv.view());
+        try LGemm.matmulParallel(pool, ws, try self.v.view().transpose(), bv.view(), g.view());
+        for (0..n) |i| {
+            for (0..n) |j| av.data[i * n + j] -= bv.data[i * n + j] * self.w.data[j];
+            g.data[i * n + i] -= 1;
+        }
+        const wmax = @max(@abs(self.w.data[0]), @abs(self.w.data[n - 1]));
+        const bn = if (generalized) try linalg.matrixNorm(.frobenius, self.b.view()) else @sqrt(@as(f64, @floatFromInt(n)));
+        const scale = (try linalg.matrixNorm(.frobenius, self.a.view()) + bn * wmax) * try linalg.matrixNorm(.frobenius, self.v.view());
+        const r = try linalg.matrixNorm(.frobenius, av.view()) / scale;
+        const o = try linalg.matrixNorm(.frobenius, g.view());
+        return @max(r, o) / (@as(f64, @floatFromInt(n)) * eps);
+    }
+};
+
+fn EigCase(comptime generalized: bool) type {
+    return struct {
+        allocator: Allocator,
+        pool: *Pool,
+        ws: *const LGemm.Workspace,
+        p: *const EigProblem,
+        pub fn run(self: @This()) void {
+            const p = self.p;
+            if (generalized) eig.eighGeneralized(self.allocator, self.pool, self.ws, p.a.view(), p.b.view(), p.w.view(), p.v.view()) catch unreachable else eig.eighJacobi(self.allocator, self.pool, p.a.view(), p.w.view(), p.v.view()) catch unreachable;
+            std.mem.doNotOptimizeAway(p.v.data.ptr);
+        }
+    };
+}
+
+fn writeLinalgRow(w: *Io.Writer, kernel: []const u8, threads: usize, n: usize, nrhs: usize, s: Stats, copy: f64, flops: f64, err: f64) !void {
+    const g = flops / @max(s.median - copy, 1);
+    try w.print("{s},{d},{d},{d},{d:.0},{d:.0},{d:.0},{d:.0},{d:.3},{d:.3}\n", .{ kernel, threads, n, nrhs, s.median, s.q1, s.q3, copy, g, err });
+    std.debug.print("{s:<18} t={d} n={d:<5} nrhs={d:<5} {d:>10.3} ms {d:>8.2} GFLOP/s  err {d:.3} n*eps\n", .{ kernel, threads, n, nrhs, s.median / 1e6, g, err });
+}
+
+fn timeFactor(comptime kind: Factor, w: *Io.Writer, io: Io, allocator: Allocator, rng: std.Random, pool: *Pool, ws: *const LGemm.Workspace, p: *const Square) !void {
+    const copy = measure(io, Copy{ .src = p.src.data, .dst = p.work.data }).median;
+    const s = measure(io, FactorCase(kind){ .allocator = allocator, .pool = pool, .ws = ws, .p = p });
+    const nf: f64 = @floatFromInt(p.n);
+    const flops = if (kind == .lu or kind == .lu_reference) 2 * nf * nf * nf / 3 else nf * nf * nf / 3;
+    try writeLinalgRow(w, @tagName(kind), pool.size(), p.n, 0, s, copy, flops, try p.factorError(kind, allocator, rng));
+}
+
+fn linalgSuite(io: Io, arena: Allocator, allocator: Allocator, rng: std.Random) !void {
+    const file = try createCsv(io, arena, "linalg");
+    defer file.close(io);
+    var buf: [4096]u8 = undefined;
+    var fw = file.writer(io, &buf);
+    const w = &fw.interface;
+    try writeHeader(w, io, arena, null);
+    try w.print("# threads column overrides the threads header. gflops uses nominal flops (lu and solve 2n^3/3, cholesky n^3/3, trsm n^2 nrhs, eigh and eigh_generalized n^3) over median minus copy_ns, where copy_ns refreshes the in-place input. err_neps: solve backward error over n eps for the factorizations and solve, max(residual, orthogonality) over n eps for the eigensolvers, 0 = not measured\n", .{});
+    try w.print("kernel,threads,n,nrhs,median_ns,q1_ns,q3_ns,copy_ns,gflops,err_neps\n", .{});
+    for ([_]usize{ 1, 8 }) |t| {
+        const pool = try Pool.init(allocator, io, t);
+        defer pool.deinit(allocator);
+        var ws = try LGemm.Workspace.init(allocator, t);
+        defer ws.deinit(allocator);
+        for ([_]usize{ 256, 512, 1024, 2048, 4096 }) |n| {
+            var p = try Square.init(allocator, n);
+            defer p.deinit(allocator);
+            randomFill(p.src, rng, -1, 1);
+            if (t == 1 and n <= 2048) try timeFactor(.lu_reference, w, io, allocator, rng, pool, &ws, &p);
+            try timeFactor(.lu, w, io, allocator, rng, pool, &ws, &p);
+            var b = try Tensor.init(allocator, &.{n});
+            defer b.deinit(allocator);
+            randomFill(b, rng, -1, 1);
+            const solve = SolveCase{ .allocator = allocator, .pool = pool, .ws = &ws, .a = p.src.view(), .b = b.view() };
+            const s = measure(io, solve);
+            var x = try linalg.solveBlocked(allocator, pool, &ws, p.src.view(), b.view());
+            defer x.deinit(allocator);
+            const nf: f64 = @floatFromInt(n);
+            try writeLinalgRow(w, "solve", t, n, 1, s, 0, 2 * nf * nf * nf / 3, backwardError(p.src.data, x.data, b.data));
+            try spdFill(allocator, rng, pool, &ws, p.src);
+            if (t == 1 and n <= 2048) try timeFactor(.cholesky_reference, w, io, allocator, rng, pool, &ws, &p);
+            try timeFactor(.cholesky, w, io, allocator, rng, pool, &ws, &p);
+        }
+        for ([_]usize{ 1024, 2048 }) |n| {
+            var l = try Tensor.init(allocator, &.{ n, n });
+            defer l.deinit(allocator);
+            const inv_n = 1 / @as(f64, @floatFromInt(n));
+            for (0..n) |i| {
+                for (0..n) |j| l.data[i * n + j] = if (j < i) (rng.float(f64) * 2 - 1) * inv_n else if (j == i) 1 + rng.float(f64) else 0;
+            }
+            for ([_]usize{ 1, 64, n }) |nrhs| {
+                var src = try Tensor.init(allocator, &.{ n, nrhs });
+                defer src.deinit(allocator);
+                randomFill(src, rng, -1, 1);
+                var b = try Tensor.init(allocator, &.{ n, nrhs });
+                defer b.deinit(allocator);
+                const copy = measure(io, Copy{ .src = src.data, .dst = b.data }).median;
+                const flops = @as(f64, @floatFromInt(n * n * nrhs));
+                inline for (.{ false, true }) |blocked| {
+                    if (blocked or t == 1) {
+                        const s = measure(io, TrsmCase(blocked){ .pool = pool, .ws = &ws, .l = l.view(), .src = src.data, .b = b.view() });
+                        try writeLinalgRow(w, if (blocked) "trsm" else "trsm_reference", t, n, nrhs, s, copy, flops, 0);
+                    }
+                }
+            }
+        }
+        for ([_]usize{ 64, 128, 256, 512, 1024, 2000 }) |n| {
+            if (n == 2000 and t == 1) continue;
+            var p = try EigProblem.init(allocator, rng, pool, &ws, n);
+            defer p.deinit(allocator);
+            const nf: f64 = @floatFromInt(n);
+            inline for (.{ false, true }) |generalized| {
+                if (!generalized or (n >= 128 and n <= 1024)) {
+                    const case = EigCase(generalized){ .allocator = allocator, .pool = pool, .ws = &ws, .p = &p };
+                    const s = if (n >= 1024) measureSlow(io, case) else measure(io, case);
+                    try writeLinalgRow(w, if (generalized) "eigh_generalized" else "eigh", t, n, 0, s, 0, nf * nf * nf, try p.eigenError(allocator, pool, &ws, generalized));
+                }
+            }
+        }
+        try w.flush();
+    }
+}
+
 pub fn main(init: std.process.Init) !void {
     if (builtin.mode != .fast) {
         std.debug.print("benchmarks must be built with -Doptimize=ReleaseFast\n", .{});
@@ -711,8 +1004,12 @@ pub fn main(init: std.process.Init) !void {
         try parallelSuite(io, arena, allocator, rng);
         ran = true;
     }
+    if (all or std.mem.eql(u8, suite, "linalg")) {
+        try linalgSuite(io, arena, allocator, rng);
+        ran = true;
+    }
     if (!ran) {
-        std.debug.print("usage: zig build bench -Doptimize=ReleaseFast -- roofline|matmul|tiles|elementwise|contract|parallel|gemm_parallel|all\n", .{});
+        std.debug.print("usage: zig build bench -Doptimize=ReleaseFast -- roofline|matmul|tiles|elementwise|contract|parallel|gemm_parallel|linalg|all\n", .{});
         std.process.exit(1);
     }
 }

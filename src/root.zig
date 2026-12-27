@@ -11,6 +11,7 @@ pub const dual = @import("dual.zig");
 pub const Dual = dual.Dual;
 pub const mechanics = @import("mechanics.zig");
 pub const gemm = @import("gemm.zig");
+pub const eig = @import("eig.zig");
 pub const pool = @import("pool.zig");
 pub const Pool = pool.Pool;
 
@@ -21,5 +22,6 @@ test {
     _ = dual;
     _ = mechanics;
     _ = gemm;
+    _ = eig;
     _ = pool;
 }

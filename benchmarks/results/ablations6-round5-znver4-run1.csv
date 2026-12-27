@@ -1,0 +1,20 @@
+# date: 2026-12-27
+# zig: 0.17.1
+# optimize: fast
+# cpu: znver4
+# vector_len: 8
+# threads: 1
+# power_scheme: Power Scheme GUID: 6fecc5ae-f350-48a5-b669-b472cb895ccf  (Turbo)
+# power_mode: best performance
+# power_source: AC
+# gemm_default: mr=8 nr=24 mc=384 kc=384 nc=4080
+# threads column overrides the threads header; gflops uses nominal flops (LU 2n^3/3, trsm n^2 nrhs) over median minus copy_ns; err_neps is the solve backward error over n eps (0 = not measured)
+decision,variant,threads,n,nrhs,median_ns,q1_ns,q3_ns,copy_ns,gflops,err_neps
+G1,two_solves,8,128,0,58653,55141,63018,1780,73.749,8.547
+G1,explicit_inverse,8,128,0,73446,72154,83692,1979,58.688,8.175
+G1,two_solves,8,256,0,305000,267333,331867,8684,113.239,13.745
+G1,explicit_inverse,8,256,0,398600,380467,431567,8462,86.007,13.870
+G1,two_solves,8,512,0,2125300,1992900,2230700,36450,128.509,23.661
+G1,explicit_inverse,8,512,0,2254500,2091400,2592600,36350,121.018,23.552
+G1,two_solves,8,1024,0,18582600,17074600,21881800,427750,118.287,38.760
+G1,explicit_inverse,8,1024,0,22340000,18689300,26084800,431350,98.020,38.345

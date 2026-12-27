@@ -82,7 +82,7 @@ pub const parallel_config: Config = blk: {
 };
 
 // Below about 32K flops per worker, threading costs more than it saves (docs/benchmarks.md, Q5).
-const gemm_grain_flops = 32 * 1024;
+pub const gemm_grain_flops = 32 * 1024;
 
 pub fn Packed(comptime cfg: Config) type {
     comptime assert(cfg.nr % vector_len == 0 and cfg.mc % cfg.mr == 0 and cfg.nc % cfg.nr == 0);
@@ -119,7 +119,7 @@ pub fn Packed(comptime cfg: Config) type {
             }
         };
 
-        fn packA(dst: []f64, a: View, ic: usize, pc: usize, mcur: usize, kcur: usize) void {
+        fn packA(comptime negate: bool, dst: []f64, a: View, ic: usize, pc: usize, mcur: usize, kcur: usize) void {
             const rs = a.strides[0];
             const cs = a.strides[1];
             var i: usize = 0;
@@ -128,7 +128,7 @@ pub fn Packed(comptime cfg: Config) type {
                 const rows = @min(mr, mcur - i);
                 for (0..kcur) |p| {
                     const col = a.offset + (ic + i) * rs + (pc + p) * cs;
-                    for (0..mr) |r| sliver[p * mr + r] = if (r < rows) a.data[col + r * rs] else 0;
+                    for (0..mr) |r| sliver[p * mr + r] = if (r >= rows) 0 else if (negate) -a.data[col + r * rs] else a.data[col + r * rs];
                 }
             }
         }
@@ -203,11 +203,19 @@ pub fn Packed(comptime cfg: Config) type {
         }
 
         pub fn matmul(ws: *const Workspace, a: View, b: View, c: View) error{ShapeMismatch}!void {
+            return serial(false, ws, a, b, c);
+        }
+
+        pub fn matmulSub(ws: *const Workspace, a: View, b: View, c: View) error{ShapeMismatch}!void {
+            return serial(true, ws, a, b, c);
+        }
+
+        fn serial(comptime sub: bool, ws: *const Workspace, a: View, b: View, c: View) error{ShapeMismatch}!void {
             try checkShapes(a, b, c);
             const m = a.shape[0];
             const k = a.shape[1];
             const n = b.shape[1];
-            zero(c);
+            if (!sub) zero(c);
             const as_block = ws.slot(0);
 
             var jc: usize = 0;
@@ -220,60 +228,70 @@ pub fn Packed(comptime cfg: Config) type {
                     var ic: usize = 0;
                     while (ic < m) : (ic += cfg.mc) {
                         const mcur = @min(cfg.mc, m - ic);
-                        packA(as_block, a, ic, pc, mcur, kcur);
+                        packA(sub, as_block, a, ic, pc, mcur, kcur);
                         microTiles(as_block, ws.b, c, ic, jc, mcur, kcur, ncur);
                     }
                 }
             }
         }
 
-        const Block = struct {
-            ws: *const Workspace,
-            a: View,
-            b: View,
-            c: View,
-            m: usize,
-            jc: usize,
-            pc: usize,
-            ncur: usize,
-            kcur: usize,
+        fn Block(comptime sub: bool) type {
+            return struct {
+                ws: *const Workspace,
+                a: View,
+                b: View,
+                c: View,
+                m: usize,
+                jc: usize,
+                pc: usize,
+                ncur: usize,
+                kcur: usize,
 
-            fn part(len: usize, i: usize, w: usize) [2]usize {
-                return .{ len * i / w, len * (i + 1) / w };
-            }
-
-            fn packBRange(blk: Block, i: usize, w: usize) void {
-                const s = part((blk.ncur + nr - 1) / nr, i, w);
-                if (s[0] == s[1]) return;
-                packB(blk.ws.b[s[0] * blk.kcur * nr ..], blk.b, blk.pc, blk.jc + s[0] * nr, blk.kcur, @min(blk.ncur, s[1] * nr) - s[0] * nr);
-            }
-
-            fn rows(blk: Block, i: usize, w: usize) void {
-                const t = part((blk.m + mr - 1) / mr, i, w);
-                const row_lo = t[0] * mr;
-                const row_hi = @min(blk.m, t[1] * mr);
-                if (row_lo == row_hi) return;
-                if (blk.pc == 0) {
-                    const own = blk.c.slice(0, row_lo, row_hi, 1) catch unreachable;
-                    zero(own.slice(1, blk.jc, blk.jc + blk.ncur, 1) catch unreachable);
+                fn part(len: usize, i: usize, w: usize) [2]usize {
+                    return .{ len * i / w, len * (i + 1) / w };
                 }
-                const as_block = blk.ws.slot(i);
-                var ic = row_lo;
-                while (ic < row_hi) : (ic += cfg.mc) {
-                    const mcur = @min(cfg.mc, row_hi - ic);
-                    packA(as_block, blk.a, ic, blk.pc, mcur, blk.kcur);
-                    microTiles(as_block, blk.ws.b, blk.c, ic, blk.jc, mcur, blk.kcur, blk.ncur);
+
+                fn packBRange(blk: @This(), i: usize, w: usize) void {
+                    const s = part((blk.ncur + nr - 1) / nr, i, w);
+                    if (s[0] == s[1]) return;
+                    packB(blk.ws.b[s[0] * blk.kcur * nr ..], blk.b, blk.pc, blk.jc + s[0] * nr, blk.kcur, @min(blk.ncur, s[1] * nr) - s[0] * nr);
                 }
-            }
-        };
+
+                fn rows(blk: @This(), i: usize, w: usize) void {
+                    const t = part((blk.m + mr - 1) / mr, i, w);
+                    const row_lo = t[0] * mr;
+                    const row_hi = @min(blk.m, t[1] * mr);
+                    if (row_lo == row_hi) return;
+                    if (!sub and blk.pc == 0) {
+                        const own = blk.c.slice(0, row_lo, row_hi, 1) catch unreachable;
+                        zero(own.slice(1, blk.jc, blk.jc + blk.ncur, 1) catch unreachable);
+                    }
+                    const as_block = blk.ws.slot(i);
+                    var ic = row_lo;
+                    while (ic < row_hi) : (ic += cfg.mc) {
+                        const mcur = @min(cfg.mc, row_hi - ic);
+                        packA(sub, as_block, blk.a, ic, blk.pc, mcur, blk.kcur);
+                        microTiles(as_block, blk.ws.b, blk.c, ic, blk.jc, mcur, blk.kcur, blk.ncur);
+                    }
+                }
+            };
+        }
 
         pub fn matmulParallel(pool: *Pool, ws: *const Workspace, a: View, b: View, c: View) error{ShapeMismatch}!void {
+            return parallel(false, pool, ws, a, b, c);
+        }
+
+        pub fn matmulSubParallel(pool: *Pool, ws: *const Workspace, a: View, b: View, c: View) error{ShapeMismatch}!void {
+            return parallel(true, pool, ws, a, b, c);
+        }
+
+        fn parallel(comptime sub: bool, pool: *Pool, ws: *const Workspace, a: View, b: View, c: View) error{ShapeMismatch}!void {
             try checkShapes(a, b, c);
             const m = a.shape[0];
             const k = a.shape[1];
             const n = b.shape[1];
             const workers = @min(pool.size(), (m + mr - 1) / mr, 2 * m * n * k / gemm_grain_flops);
-            if (workers <= 1) return matmul(ws, a, b, c);
+            if (workers <= 1) return serial(sub, ws, a, b, c);
             assert(ws.slots() >= workers);
 
             var jc: usize = 0;
@@ -281,9 +299,9 @@ pub fn Packed(comptime cfg: Config) type {
                 const ncur = @min(cfg.nc, n - jc);
                 var pc: usize = 0;
                 while (pc < k) : (pc += cfg.kc) {
-                    const blk: Block = .{ .ws = ws, .a = a, .b = b, .c = c, .m = m, .jc = jc, .pc = pc, .ncur = ncur, .kcur = @min(cfg.kc, k - pc) };
-                    pool.run(workers, blk, Block.packBRange);
-                    pool.run(workers, blk, Block.rows);
+                    const blk: Block(sub) = .{ .ws = ws, .a = a, .b = b, .c = c, .m = m, .jc = jc, .pc = pc, .ncur = ncur, .kcur = @min(cfg.kc, k - pc) };
+                    pool.run(workers, blk, Block(sub).packBRange);
+                    pool.run(workers, blk, Block(sub).rows);
                 }
             }
         }
@@ -487,6 +505,50 @@ test "parallel matmul on strided views matches serial and leaves the border unto
     for (0..37) |i| {
         for (0..40) |j| {
             if (j < 5 or j >= 34) try testing.expectEqual(7, cw.data[i * 40 + j]);
+        }
+    }
+}
+
+test "matmulSub subtracts the product within the dot-product bound, and parallel is bitwise equal to serial" {
+    var prng = std.Random.DefaultPrng.init(45);
+    const rng = prng.random();
+    const shapes = [_][3]usize{ .{ 97, 61, 83 }, .{ 20, 300, 300 }, .{ 130, 3, 9 }, .{ 6, 0, 5 }, .{ 1, 1, 1 } };
+    for ([_]usize{ 1, 3, 8 }) |size| {
+        const pool = try Pool.init(testing.allocator, testing.io, size);
+        defer pool.deinit(testing.allocator);
+        for (shapes) |s| {
+            var a = try randomTensor(testing.allocator, rng, &.{ s[0], s[1] });
+            defer a.deinit(testing.allocator);
+            var b = try randomTensor(testing.allocator, rng, &.{ s[1], s[2] });
+            defer b.deinit(testing.allocator);
+            var c0 = try randomTensor(testing.allocator, rng, &.{ s[0], s[2] });
+            defer c0.deinit(testing.allocator);
+            var serial = try c0.view().clone(testing.allocator);
+            defer serial.deinit(testing.allocator);
+            var c = try c0.view().clone(testing.allocator);
+            defer c.deinit(testing.allocator);
+            var product = try Tensor.init(testing.allocator, &.{ s[0], s[2] });
+            defer product.deinit(testing.allocator);
+            inline for (.{ .{ tiny, tiny }, .{ default_config, parallel_config } }) |pair| {
+                var ws_serial = try Packed(pair[0]).Workspace.init(testing.allocator, 1);
+                defer ws_serial.deinit(testing.allocator);
+                var ws = try Packed(pair[1]).Workspace.init(testing.allocator, size);
+                defer ws.deinit(testing.allocator);
+                @memcpy(serial.data, c0.data);
+                @memcpy(c.data, c0.data);
+
+                try Packed(pair[0]).matmulSub(&ws_serial, a.view(), b.view(), serial.view());
+                try Packed(pair[1]).matmulSubParallel(pool, &ws, a.view(), b.view(), c.view());
+
+                try expectBitwiseEqual(c.view(), serial.data);
+                for (product.data, c0.data, serial.data) |*p, x0, x| p.* = x0 - x;
+                try expectMatchesReference(a.view(), b.view(), product.view());
+                if (s[1] <= pair[0].kc) {
+                    try Packed(pair[0]).matmul(&ws_serial, a.view(), b.view(), product.view());
+                    for (product.data, c0.data) |*p, x0| p.* = x0 - p.*;
+                    try expectBitwiseEqual(serial.view(), product.data);
+                }
+            }
         }
     }
 }

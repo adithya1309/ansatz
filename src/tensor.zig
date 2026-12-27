@@ -276,9 +276,32 @@ pub const View = struct {
             std.mem.eql(usize, a.dims(), b.dims()) and std.mem.eql(usize, a.steps(), b.steps());
     }
 
+    fn latticeBlock(v: View, big: usize, small: usize) ?[5]usize {
+        var h = v.shape[0];
+        var w = v.shape[1];
+        if (v.strides[0] == small and v.strides[1] == big) {
+            std.mem.swap(usize, &h, &w);
+        } else if (v.strides[0] != big or v.strides[1] != small) return null;
+        const rem = v.offset % big;
+        const c0 = rem / small;
+        if (c0 + w > big / small) return null;
+        const r0 = v.offset / big;
+        return .{ rem % small, r0, r0 + h, c0, c0 + w };
+    }
+
+    // Blocks of one strided matrix (including transposed blocks) are compared exactly; anything else by address span.
     pub fn overlaps(a: View, b: View) bool {
         const sa = a.addressSpan() orelse return false;
         const sb = b.addressSpan() orelse return false;
+        if (a.rank == 2 and b.rank == 2 and a.data.ptr == b.data.ptr) {
+            const big = @max(a.strides[0], a.strides[1]);
+            const small = @min(a.strides[0], a.strides[1]);
+            if (small > 0 and big > small and big % small == 0) {
+                if (latticeBlock(a, big, small)) |ra| {
+                    if (latticeBlock(b, big, small)) |rb| return ra[0] == rb[0] and ra[1] < rb[2] and rb[1] < ra[2] and ra[3] < rb[4] and rb[3] < ra[4];
+                }
+            }
+        }
         return sa[0] <= sb[1] and sb[0] <= sa[1];
     }
 
@@ -605,6 +628,36 @@ test "overlap detection" {
 
     try testing.expect(!View.overlaps(top, bottom));
     try testing.expect(View.overlaps(v, top));
+}
+
+test "overlap is exact for 2-D blocks of one matrix, including transposed blocks" {
+    var t = try iota(testing.allocator, &.{ 6, 6 });
+    defer t.deinit(testing.allocator);
+    const v = t.view();
+    const left = try (try v.slice(0, 2, 6, 1)).slice(1, 0, 2, 1);
+    const right = try (try v.slice(0, 2, 6, 1)).slice(1, 2, 6, 1);
+    const top_right = try (try v.slice(0, 0, 2, 1)).slice(1, 2, 6, 1);
+    const corner = try (try v.slice(0, 1, 3, 1)).slice(1, 1, 3, 1);
+
+    const disjoint = [_]bool{ View.overlaps(left, right), View.overlaps(top_right, right), View.overlaps(try left.transpose(), right), View.overlaps(top_right, try (try v.slice(0, 2, 6, 1)).slice(1, 0, 2, 1)) };
+    const touching = [_]bool{ View.overlaps(corner, left), View.overlaps(corner, top_right), View.overlaps(try corner.transpose(), corner), View.overlaps(v, right) };
+
+    try testing.expectEqualSlices(bool, &.{ false, false, false, false }, &disjoint);
+    try testing.expectEqualSlices(bool, &.{ true, true, true, true }, &touching);
+}
+
+test "overlap is exact for blocks of a column-strided matrix" {
+    var t = try iota(testing.allocator, &.{ 4, 8 });
+    defer t.deinit(testing.allocator);
+    const even = try t.view().slice(1, 0, 8, 2);
+    const odd = try t.view().slice(1, 1, 8, 2);
+    const even_left = try even.slice(1, 0, 1, 1);
+    const even_right = try even.slice(1, 1, 4, 1);
+    const odd_col = try (try odd.slice(1, 0, 1, 1)).slice(0, 1, 3, 1);
+
+    const results = [_]bool{ View.overlaps(even, odd), View.overlaps(even_left, even_right), View.overlaps(odd_col, odd), View.overlaps(try even_right.transpose(), even) };
+
+    try testing.expectEqualSlices(bool, &.{ false, false, true, true }, &results);
 }
 
 test "merge collapses compatible axis runs without copying" {

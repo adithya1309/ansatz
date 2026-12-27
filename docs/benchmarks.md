@@ -1,6 +1,6 @@
-# Benchmarks (Milestones 4 and 5: kernel engine and parallel execution)
+# Benchmarks (Milestones 4-6: kernel engine, parallel execution, linear algebra)
 
-Milestone 4 numbers are single-threaded; Milestone 5 tables give the thread count. All numbers are f64 on a Ryzen 9 8945HS (Zen 4), Zig 0.17.1 ReleaseFast, Windows 11, AC power, ASUS "Turbo" scheme with Windows power mode "best performance". Every value is the median of 7 or 21 samples, each sample at least 1 ms after a warm-up call. Raw data with metadata headers is in `benchmarks/results/`.
+Milestone 4 numbers are single-threaded; Milestone 5 and 6 tables give the thread count. All numbers are f64 on a Ryzen 9 8945HS (Zen 4), Zig 0.17.1 ReleaseFast, Windows 11, AC power, ASUS "Turbo" scheme with Windows power mode "best performance". Every value is the median of 7 or 21 samples, each sample at least 1 ms after a warm-up call. Raw data with metadata headers is in `benchmarks/results/`.
 
 Reproduce:
 ```powershell
@@ -8,6 +8,8 @@ zig build bench -Doptimize=ReleaseFast -- all
 zig build bench -Doptimize=ReleaseFast -Dcpu=x86_64_v3 -- all
 uv run --with numpy python benchmarks/numpy_matmul.py
 uv run --with numpy python benchmarks/numpy_elementwise.py
+uv run --with numpy python benchmarks/numpy_linalg.py 1
+uv run --with numpy python benchmarks/numpy_linalg.py 8
 ```
 
 Noise: repeated runs of the same config differ by up to about 10% (laptop boost clocks), and IQR/median is often 5-15% at n >= 512. Differences smaller than that are not claimed below.
@@ -361,4 +363,86 @@ Same rule as 5a: faster worst case over 2 runs × 2 builds, compared by the geom
 - **15-16 threads:** hard pinning makes GEMM stall in 3-7 of 20 runs, against none for OS scheduling, because no logical CPU is left free for other work.
 
 The hybrid keeps both good sides. The pooled rankings sit within noise of each other, and they differed between rounds: physical-first led round 3, and sequential led round 3b (0.703), ahead of the ideal-processor hint (0.657, measured in round 3b only). The 5a elementwise stalls at 15-16 threads stay open: hard pinning doubles their worst case but makes GEMM's worst case 3-5× lower at 15-16 threads (1024³: 53-97 vs 266-287 GFLOP/s), and GEMM is the centrepiece.
+
+# Milestone 6: linear algebra on the kernels
+
+Blocked LU, triangular solves and Cholesky, with their trailing updates through `matmulSub`/`matmulSubParallel` (C -= A·B, packing -A). There is also a parallel round-robin Jacobi eigensolver, plus the generalized symmetric problem via Cholesky. The unblocked M2 `luFactor` and the new unblocked `choleskyFactor`/`solveTriangular` stay as references. Factorizations work in place, so each timed call first copies a pristine input. That copy is timed separately (`copy_ns`) and subtracted before computing GFLOP/s. GFLOP/s use nominal counts: LU and solve 2n³/3, Cholesky n³/3, trsm n²·nrhs, and n³ as a size-normalised rate for the eigensolvers. `err_neps` is the solve backward error (factorizations) or max(residual, orthogonality) in Frobenius norm (eigensolvers), divided by n·eps. LU timings use plain random matrices, so pivoting and row swaps happen.
+
+## Blocked vs unblocked, 1 thread, AVX-512 build (`linalg-znver4.csv`)
+
+| n | LU ref (ms) | LU blocked (ms) | Speedup | Cholesky ref (ms) | Cholesky blocked (ms) | Speedup |
+|---|---|---|---|---|---|---|
+| 256 | 1.44 | 1.04 | 1.4× | 0.34 | 0.38 | 0.9× |
+| 512 | 13.3 | 3.56 | 3.7× | 2.09 | 2.20 | 0.95× |
+| 1024 | 119 | 27.7 | 4.3× | 23.7 | 17.1 | 1.4× |
+| 2048 | 2371 | 182 | 13.0× | 421 | 120 | 3.5× |
+| 4096 | - | 1190 (38.9 GFLOP/s) | - | - | 784 (29.7 GFLOP/s) | - |
+
+The references are capped at n = 2048. The unblocked Cholesky reference is a dot-product (Banachiewicz) kernel that reads rows contiguously, so it is competitive up to n = 512. Below n = 1024 the blocked version does not pay for its extra passes. Lower-triangular solve with n = 2048 and 2048 right-hand sides: 1371 ms unblocked vs 215 ms blocked (6.4×). With 64 right-hand sides the gain is 1.5×. A single right-hand side uses the unblocked kernel by design (T1).
+
+## 1 vs 8 threads, AVX-512 build
+
+| Kernel | 1 thread | 8 threads | Scaling |
+|---|---|---|---|
+| LU n = 4096 | 38.9 GFLOP/s | 97.4 | 2.5× |
+| LU n = 1024 | 26.3 | 66.0 | 2.5× |
+| Cholesky n = 4096 | 29.7 | 100.2 | 3.4× |
+| Cholesky n = 2048 | 24.4 | 112.1 | 4.6× |
+| trsm n = 2048, 2048 rhs | 40.6 | 225.5 | 5.6× |
+| eigh n = 1024 | 14.9 s | 2.57 s | 5.8× |
+| eigh n = 2000 | - | 61.0 s | - |
+
+The serial panel, its copies and the row swaps limit LU and Cholesky scaling. GEMM at the same sizes reaches about 300-365 GFLOP/s on 8 threads (5b). The AVX2 build is within run-to-run noise of these numbers on most rows (`linalg-x86_64_v3.csv`), and faster on several 1-thread rows (LU 1024: 35.3 vs 26.3 GFLOP/s). On 8 threads, trsm with many right-hand sides is slower on AVX2 (151 vs 225 GFLOP/s), following the GEMM gap.
+
+## Comparison with NumPy (`linalg-numpy-t{1,8}.csv`, scipy-openblas 0.3.34)
+
+Milliseconds. tensr numbers are from the AVX-512 build. NumPy's `solve` includes its LU, and `eigh` is LAPACK `syevd` (tridiagonal reduction plus divide and conquer).
+
+| Kernel | n | tensr 1t | NumPy 1t | tensr 8t | NumPy 8t |
+|---|---|---|---|---|---|
+| solve | 512 | 3.81 | 4.33 | 3.19 | 9.81 |
+| solve | 1024 | 33.2 | 23.8 | 17.0 | 22.5 |
+| solve | 2048 | 189 | 188 | 92.0 | 104 |
+| solve | 4096 | 1226 | 1739 | 638 | 1218 |
+| cholesky | 1024 | 17.1 | 27.5 | 5.15 | 28.9 |
+| cholesky | 4096 | 784 | 1752 | 241 | 1661 |
+| eigh | 256 | 99.5 | 5.32 | 31.3 | 8.27 |
+| eigh | 1024 | 14934 | 186 | 2569 | 158 |
+| eigh | 2000 | - | - | 61003 | 479 |
+
+- **solve:** at 1 thread, ahead of OpenBLAS at 512 and 4096, level at 2048, and 40% behind at 1024 (33 vs 24 ms). Ahead on 8 threads at every size measured.
+- **cholesky:** ahead at 1 and 8 threads. NumPy's Cholesky barely changes between 1 and 8 threads in this build (1752 vs 1661 ms at 4096), so the 8-thread gap says more about that build's `potrf` threading than about tensr.
+- **eigh:** Jacobi is 16-127× slower, as planned. `syevd` needs about 4n³/3 flops for the reduction plus a cheap tridiagonal solve, while each Jacobi sweep costs about 3n³ and takes 8-12 sweeps. At n = 2000, A and Vᵀ are 32 MB each, well past L3, so every round-robin step streams them from memory. 61 s for the M7 oscillator chain (n ≈ 2000) works but is slow. A blocked Jacobi or tridiagonal QR is the fix (out of M6 scope).
+- **Accuracy:** factorization backward errors are 0.001-0.006 n·eps everywhere. The Jacobi error grows with n: 5.6 n·eps at n = 64, 38 at 1024 and 62 at 2000 (Frobenius norms, so a factor of about n above the per-entry error).
+
+## Ablations (`ablations6-round*-*.csv`)
+
+Same rule as 5a/5b: keep the faster worst case over 2 runs × 2 builds, compared by the geometric mean of worst-case/best ratios. Every variant passed the residual tests first. The accuracy-sensitive decisions record the measured error. No option was more than 10× less accurate than another; the errors were equal to within a few percent everywhere. Rounds ran in dependency order. Each round re-measured the current default as its baseline, and a winner at a sweep edge triggered an extended sweep.
+
+| # | Decision | Options | Worst-case geomean (examples) | Kept |
+|---|---|---|---|---|
+| L4 | Trailing update | `matmulSub` packing -A / temporary product then subtract | 1.000 vs 0.864 (LU 1024, 1 thread: 20.5 vs 15.8 GFLOP/s) | `matmulSub` |
+| T1 | Triangular solve | unblocked / blocked with block 32-256 / nrhs cutoff | Round 1: block 128 0.718, 256 0.644, 64 0.615, 32 0.493, unblocked 0.371, but unblocked wins every nrhs = 1 case by 2-7×. Round 1b (nrhs 2-32): blocked wins from nrhs = 2. Over all nrhs ≥ 2 cases: 64 0.939 vs 128 0.813 | block 64, unblocked for nrhs = 1 |
+| L1 | LU block size | 32-384 / unblocked / `clamp(n/16, 64, 256)` | Round 2 (in-place panel): 128 0.944, 256 0.931, unblocked 0.293. Re-swept after L6/L2: 2c 192 0.865, 64 0.841. 2d (leaf 1): 64 0.868 (sweep edge), 96 0.846, 128 0.825. 2e: n/16 0.919, 64 0.821, 96 0.798, 48 0.756, 32 0.693 | `clamp(n/16, 64, 256)`. Caveat: at n = 1024 this is block 64, yet the two options' worst cases differed by 30% (29.4 vs 20.2), so LU timings at that size are noisy |
+| L2 | Panel | recursive / recursive to 4-32-column leaves / iterative | In place (2, 2b): leaf 8 best (1.000, then 0.966). With the panel copy (2c): pure recursive 0.998, leaf 8 0.919, leaf 4 0.774, leaf 16 0.775, leaf 32 0.533, iterative 0.113 | pure recursive |
+| L3 | Row swaps | per panel on the left and right blocks / whole rows during the panel | 1.000 vs 0.921 for whole rows (in place) | superseded by L6: the copied panel swaps inside the buffer, then the left and right blocks |
+| L5 | Update threading | `matmulSubParallel` / serial | 1.000 vs 0.695 (n = 4096 at 8 threads: 35 vs 18 GFLOP/s) | parallel |
+| L6 | Panel layout (added) | in place / copied into a column-contiguous buffer | 1.000 vs 0.550 (n = 4096 at 8 threads: 113 vs 35) | copy (`luFactorBlocked` now takes an allocator) |
+| L7 | LU's U₁₂ solve (added) | blocked trsm (64) / unblocked | 0.993 vs 0.904 | blocked |
+| C1 | Cholesky block size | 32-256 / unblocked | 64 0.923, 128 0.891, 256 0.821, 32 0.700, unblocked 0.595 | 64 |
+| C2 | Cholesky update | lower-triangle recursive GEMMs plus diagonal leaves / full-square GEMM into a temporary | 1.000 vs 0.595 | lower triangle |
+| J1 | Jacobi threshold | skip rotations with \|a_pq\| ≤ eps·\|A\|_F/n / always rotate | 0.980 vs 0.876, same error | threshold |
+| J2 | Serial rotation | contiguous rows plus symmetric copy-back / strided rows and columns | 0.944 vs 0.591 (n = 1024: 40 vs 102 s) | moot: the serial path lost J3 and was deleted |
+| J3 | Ordering | parallel round-robin / serial cyclic | 0.987 vs 0.371 (n = 1024 at 8 threads: 3.0 vs 41 s). Serial wins only at n = 64 | round-robin |
+| J4 | Round-robin step (added) | column rotations fused per pair / second pass | 1.000 vs 0.874, bitwise equal (n = 2000 at 8 threads: 63 vs 90 s) | fused |
+| G1 | Generalized reduction | two triangular solves / explicit L⁻¹ plus two GEMMs (reduction timed alone) | 1.000 vs 0.704, equal error | two solves |
+
+Not ablated: the syrk leaf size (32), the Jacobi sweep cap (50) and the panel's recursion split point (half). Also not ablated, because they cannot be timed: the API (explicit pool and workspace, left-side triangular solves, lower-triangle storage, NumPy eigen conventions) and errors versus assertions.
+
+Deviations from the plan:
+- LU timing uses plain random matrices rather than diagonally dominant ones, so pivoting is exercised.
+- `eighJacobi` reads only the lower triangle, as NumPy does with `UPLO='L'`, instead of asserting symmetry. The generalized problem's C = L⁻¹AL⁻ᵀ is not exactly symmetric in floating point.
+- J3 was measured up to n = 1024. Serial cyclic does not use the pool, so its n = 2000 time at 8 threads would equal its 1-thread time (about 5 minutes per call). Round-robin at n = 2000 is in the `linalg` suite.
+- L6, L7 and J4 were added when the round results pointed to the panel and the Jacobi row passes as the bottlenecks (no profiler was run).
+- The first round-2b run was discarded after the laptop entered Modern Standby mid-run. Later runs held a keep-awake request (`SetThreadExecutionState`) for their duration.
 
