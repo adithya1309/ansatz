@@ -962,6 +962,221 @@ fn linalgSuite(io: Io, arena: Allocator, allocator: Allocator, rng: std.Random) 
     }
 }
 
+const mech = tensr.mechanics;
+
+fn writeAppsRow(w: *Io.Writer, kernel: []const u8, threads: usize, n: usize, s: Stats, err: f64, extra: f64) !void {
+    try w.print("{s},{d},{d},{d:.0},{d:.0},{d:.0},{d:.3},{e:.3}\n", .{ kernel, threads, n, s.median, s.q1, s.q3, err, extra });
+    std.debug.print("{s:<18} t={d} n={d:<9} {d:>12.3} ms  err {d:.3}  extra {e:.3}\n", .{ kernel, threads, n, s.median / 1e6, err, extra });
+}
+
+const ModesCase = struct {
+    allocator: Allocator,
+    pool: *Pool,
+    ws: *const LGemm.Workspace,
+    mass: View,
+    stiff: View,
+    omega: View,
+    modes: View,
+    pub fn run(self: ModesCase) void {
+        mech.normalModes(self.allocator, self.pool, self.ws, self.mass, self.stiff, self.omega, self.modes) catch unreachable;
+        std.mem.doNotOptimizeAway(self.modes.data.ptr);
+    }
+};
+
+const EighFast = struct {
+    allocator: Allocator,
+    pool: *Pool,
+    ws: *const LGemm.Workspace,
+    p: *const EigProblem,
+    pub fn run(self: EighFast) void {
+        eig.eigh(self.allocator, self.pool, self.ws, self.p.a.view(), self.p.w.view(), self.p.v.view()) catch unreachable;
+        std.mem.doNotOptimizeAway(self.p.v.data.ptr);
+    }
+};
+
+const StepCase = struct {
+    allocator: Allocator,
+    pool: *Pool,
+    q: []f64,
+    qd: []f64,
+    pub fn run(self: StepCase) void {
+        mech.rk4Step(self.allocator, self.pool, mech.PendulumChain{ .m = 1, .l = 0.5, .g = 9.81 }, self.q, self.qd, 1e-4) catch unreachable;
+        std.mem.doNotOptimizeAway(self.q.ptr);
+    }
+};
+
+const MassSolveCase = struct {
+    src: []const f64,
+    work: View,
+    rhs_src: []const f64,
+    rhs: View,
+    pub fn run(self: MassSolveCase) void {
+        @memcpy(self.work.data, self.src);
+        @memcpy(self.rhs.data, self.rhs_src);
+        linalg.choleskyFactor(self.work) catch unreachable;
+        linalg.solveTriangular(true, false, self.work, self.rhs) catch unreachable;
+        linalg.solveTriangular(false, false, self.work.transpose() catch unreachable, self.rhs) catch unreachable;
+        std.mem.doNotOptimizeAway(self.rhs.data.ptr);
+    }
+};
+
+const InertiaCase = struct {
+    pool: *Pool,
+    points: View,
+    masses: View,
+    out: View,
+    pub fn run(self: InertiaCase) void {
+        mech.inertia(self.pool, self.points, self.masses, self.out) catch unreachable;
+        std.mem.doNotOptimizeAway(self.out.data.ptr);
+    }
+};
+
+const Body = enum { cube, sphere, cylinder };
+
+fn fillBody(body: Body, rng: std.Random, pts: Tensor) void {
+    const n = pts.shape[0];
+    for (0..n) |i| {
+        const p = pts.data[i * 3 ..][0..3];
+        while (true) {
+            for (p) |*x| x.* = rng.float(f64) * 2 - 1;
+            const r2 = p[0] * p[0] + p[1] * p[1];
+            switch (body) {
+                .cube => {
+                    for (p) |*x| x.* *= 0.5;
+                    break;
+                },
+                .sphere => if (r2 + p[2] * p[2] <= 1) break,
+                .cylinder => if (r2 <= 1) break,
+            }
+        }
+    }
+}
+
+// Unit total mass: cube of side 1, sphere of radius 1, cylinder of radius 1 and height 2 along z.
+fn bodyInertia(body: Body) [3]f64 {
+    return switch (body) {
+        .cube => .{ 1.0 / 6.0, 1.0 / 6.0, 1.0 / 6.0 },
+        .sphere => .{ 0.4, 0.4, 0.4 },
+        .cylinder => .{ (3.0 + 4.0) / 12.0, (3.0 + 4.0) / 12.0, 0.5 },
+    };
+}
+
+fn appsSuite(io: Io, arena: Allocator, allocator: Allocator, rng: std.Random) !void {
+    const file = try createCsv(io, arena, "apps");
+    defer file.close(io);
+    var buf: [4096]u8 = undefined;
+    var fw = file.writer(io, &buf);
+    const w = &fw.interface;
+    try writeHeader(w, io, arena, null);
+    try w.print("# threads column overrides the threads header.\n", .{});
+    try w.print("# chain_modes: fixed-fixed spring chain m=1.3 k=2.1 through normalModes; err_neps = max |omega - analytic| / (n eps omega_max), extra = max (1 - |<v_k, analytic mode>|) over all modes\n", .{});
+    try w.print("# eigh, eigh_generalized: err_neps = max(residual, orthogonality) over n eps\n", .{});
+    try w.print("# pendulum_step: one rk4Step (4 accelerations) of an n-link PendulumChain; pendulum_mass_solve: one Cholesky solve of its n x n mass matrix (accelerations does one per call)\n", .{});
+    try w.print("# inertia_*: n uniform points of unit total mass; time is the same kernel for all bodies; err_neps = 0, extra = max |I - analytic| / I_max (Monte Carlo error ~ 1/sqrt(n))\n", .{});
+    try w.print("kernel,threads,n,median_ns,q1_ns,q3_ns,err_neps,extra\n", .{});
+    for ([_]usize{ 1, 8 }) |t| {
+        const pool = try Pool.init(allocator, io, t);
+        defer pool.deinit(allocator);
+        var ws = try LGemm.Workspace.init(allocator, t);
+        defer ws.deinit(allocator);
+
+        for ([_]usize{ 16, 64, 256, 1024, 2000 }) |n| {
+            const m = 1.3;
+            const k = 2.1;
+            var mass = try Tensor.zeros(allocator, &.{ n, n });
+            defer mass.deinit(allocator);
+            var stiff = try Tensor.zeros(allocator, &.{ n, n });
+            defer stiff.deinit(allocator);
+            var omega = try Tensor.init(allocator, &.{n});
+            defer omega.deinit(allocator);
+            var modes = try Tensor.init(allocator, &.{ n, n });
+            defer modes.deinit(allocator);
+            for (0..n) |i| {
+                mass.data[i * n + i] = m;
+                stiff.data[i * n + i] = 2 * k;
+                if (i > 0) stiff.data[i * n + i - 1] = -k;
+                if (i + 1 < n) stiff.data[i * n + i + 1] = -k;
+            }
+            const case = ModesCase{ .allocator = allocator, .pool = pool, .ws = &ws, .mass = mass.view(), .stiff = stiff.view(), .omega = omega.view(), .modes = modes.view() };
+            const s = if (n >= 1024) measureSlow(io, case) else measure(io, case);
+            const nf: f64 = @floatFromInt(n);
+            const top = 2 * @sqrt(k / m);
+            var werr: f64 = 0;
+            var verr: f64 = 0;
+            for (0..n) |c| {
+                const theta = @as(f64, @floatFromInt(c + 1)) * std.math.pi / (nf + 1);
+                werr = @max(werr, @abs(omega.data[c] - top * @sin(theta / 2)));
+                var dot: f64 = 0;
+                for (0..n) |j| dot += modes.data[j * n + c] * @sin(@as(f64, @floatFromInt(j + 1)) * theta);
+                verr = @max(verr, @abs(1 - @abs(dot) * @sqrt(2 * m / (nf + 1))));
+            }
+            try writeAppsRow(w, "chain_modes", t, n, s, werr / (nf * eps * top), verr);
+        }
+
+        for ([_]usize{ 64, 256, 512, 1024, 2000 }) |n| {
+            var p = try EigProblem.init(allocator, rng, pool, &ws, n);
+            defer p.deinit(allocator);
+            const fast = EighFast{ .allocator = allocator, .pool = pool, .ws = &ws, .p = &p };
+            const s = if (n >= 1024) measureSlow(io, fast) else measure(io, fast);
+            try writeAppsRow(w, "eigh", t, n, s, try p.eigenError(allocator, pool, &ws, false), 0);
+            if (n >= 256) {
+                const gen = EigCase(true){ .allocator = allocator, .pool = pool, .ws = &ws, .p = &p };
+                const sg = if (n >= 1024) measureSlow(io, gen) else measure(io, gen);
+                try writeAppsRow(w, "eigh_generalized", t, n, sg, try p.eigenError(allocator, pool, &ws, true), 0);
+            }
+        }
+
+        for ([_]usize{ 2, 4, 8, 16, 32, 64, 128, 256 }) |n| {
+            const q = try allocator.alloc(f64, n);
+            defer allocator.free(q);
+            const qd = try allocator.alloc(f64, n);
+            defer allocator.free(qd);
+            for (q) |*x| x.* = rng.float(f64) - 0.5;
+            for (qd) |*x| x.* = rng.float(f64) * 2 - 1;
+            const s = measure(io, StepCase{ .allocator = allocator, .pool = pool, .q = q, .qd = qd });
+            try writeAppsRow(w, "pendulum_step", t, n, s, 0, 0);
+            if (t == 1) {
+                var mass = try Tensor.init(allocator, &.{ n, n });
+                defer mass.deinit(allocator);
+                var stiff = try Tensor.init(allocator, &.{ n, n });
+                defer stiff.deinit(allocator);
+                try mech.linearize(allocator, mech.PendulumChain{ .m = 1, .l = 0.5, .g = 9.81 }, q, mass.view(), stiff.view());
+                var work = try Tensor.init(allocator, &.{ n, n });
+                defer work.deinit(allocator);
+                var rhs = try Tensor.init(allocator, &.{n});
+                defer rhs.deinit(allocator);
+                const solve = MassSolveCase{ .src = mass.data, .work = work.view(), .rhs_src = qd, .rhs = rhs.view() };
+                try writeAppsRow(w, "pendulum_mass_solve", t, n, measure(io, solve), 0, 0);
+            }
+        }
+
+        for ([_]usize{ 1_000, 10_000, 100_000, 1_000_000, 10_000_000 }) |n| {
+            var pts = try Tensor.init(allocator, &.{ n, 3 });
+            defer pts.deinit(allocator);
+            var ms = try Tensor.full(allocator, &.{n}, 1 / @as(f64, @floatFromInt(n)));
+            defer ms.deinit(allocator);
+            var out: [9]f64 = undefined;
+            const ov = try View.fromSlice(&out, &.{ 3, 3 });
+            for ([_]Body{ .cube, .sphere, .cylinder }) |body| {
+                fillBody(body, rng, pts);
+                const s = measure(io, InertiaCase{ .pool = pool, .points = pts.view(), .masses = ms.view(), .out = ov });
+                const expected = bodyInertia(body);
+                const top = @max(expected[0], expected[2]);
+                var err: f64 = 0;
+                for (0..3) |i| {
+                    for (0..3) |j| err = @max(err, @abs(out[i * 3 + j] - (if (i == j) expected[i] else 0)) / top);
+                }
+                try writeAppsRow(w, switch (body) {
+                    .cube => "inertia_cube",
+                    .sphere => "inertia_sphere",
+                    .cylinder => "inertia_cylinder",
+                }, t, n, s, 0, err);
+            }
+        }
+        try w.flush();
+    }
+}
+
 pub fn main(init: std.process.Init) !void {
     if (builtin.mode != .fast) {
         std.debug.print("benchmarks must be built with -Doptimize=ReleaseFast\n", .{});
@@ -1008,8 +1223,12 @@ pub fn main(init: std.process.Init) !void {
         try linalgSuite(io, arena, allocator, rng);
         ran = true;
     }
+    if (all or std.mem.eql(u8, suite, "apps")) {
+        try appsSuite(io, arena, allocator, rng);
+        ran = true;
+    }
     if (!ran) {
-        std.debug.print("usage: zig build bench -Doptimize=ReleaseFast -- roofline|matmul|tiles|elementwise|contract|parallel|gemm_parallel|linalg|all\n", .{});
+        std.debug.print("usage: zig build bench -Doptimize=ReleaseFast -- roofline|matmul|tiles|elementwise|contract|parallel|gemm_parallel|linalg|apps|all\n", .{});
         std.process.exit(1);
     }
 }

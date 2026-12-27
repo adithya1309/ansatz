@@ -36,7 +36,7 @@ Each milestone must compile, pass `zig build test` in Debug and ReleaseSafe, and
 | 6 | Linalg on kernels | Blocked LU and Cholesky (trailing update through GEMM), triangular solves, Jacobi symmetric eigensolver, generalized symmetric eig | Residual and orthogonality tests. Blocked vs unblocked speedup. Comparison with NumPy `solve`/`eigh` |
 | 7 | Applications and scaling | Oscillator-chain normal modes up to N≈2000 (analytic ω_k = 2√(k/m)·sin(kπ/(2(N+1)))). Rigid-body inertia from point clouds as Xᵀdiag(m)X (cube, sphere, cylinder analytic checks). Cost per step for an N-link Lagrangian chain vs N | Documented accuracy and scaling plots/tables |
 
-**Deferred:** reverse-mode AD, QR, sparse, iterative solvers, NN inference, work stealing, arenas/pools without a measured need, and hardware cache counters.
+**Deferred:** reverse-mode AD, QR factorization, divide-and-conquer and MRRR eigensolvers, sparse, iterative solvers, NN inference, work stealing, arenas/pools without a measured need, and hardware cache counters. (M7 added a Householder tridiagonalization plus implicit QL eigensolver, because Jacobi took 61 s for the N = 2000 chain; Jacobi stays as the reference.)
 
 ## Fixed conventions
 - **Zig:** 0.17.1 (latest stable, 2026-11-02). Download the Windows x86_64 zip to `C:\tools\zig-<ver>\`, add it to PATH, and record the version and SHA256 in README plus `.minimum_zig_version` in `build.zig.zon`.

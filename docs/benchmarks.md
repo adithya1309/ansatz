@@ -1,6 +1,6 @@
-# Benchmarks (Milestones 4-6: kernel engine, parallel execution, linear algebra)
+# Benchmarks (Milestones 4-7: kernel engine, parallel execution, linear algebra, applications)
 
-Milestone 4 numbers are single-threaded; Milestone 5 and 6 tables give the thread count. All numbers are f64 on a Ryzen 9 8945HS (Zen 4), Zig 0.17.1 ReleaseFast, Windows 11, AC power, ASUS "Turbo" scheme with Windows power mode "best performance". Every value is the median of 7 or 21 samples, each sample at least 1 ms after a warm-up call. Raw data with metadata headers is in `benchmarks/results/`.
+Milestone 4 numbers are single-threaded; Milestone 5-7 tables give the thread count. All numbers are f64 on a Ryzen 9 8945HS (Zen 4), Zig 0.17.1 ReleaseFast, Windows 11, AC power, ASUS "Turbo" scheme with Windows power mode "best performance". Every value is the median of 7 or 21 samples, each sample at least 1 ms after a warm-up call. Raw data with metadata headers is in `benchmarks/results/`.
 
 Reproduce:
 ```powershell
@@ -446,3 +446,93 @@ Deviations from the plan:
 - L6, L7 and J4 were added when the round results pointed to the panel and the Jacobi row passes as the bottlenecks (no profiler was run).
 - The first round-2b run was discarded after the laptop entered Modern Standby mid-run. Later runs held a keep-awake request (`SetThreadExecutionState`) for their duration.
 
+# Milestone 7: applications and scaling
+
+A blocked Householder tridiagonalization plus implicit QL eigensolver (`eigh`) replaces Jacobi as the fast path, and `eighGeneralized` now uses it. On top of that: oscillator-chain normal modes through `normalModes`, rigid-body inertia from point clouds, and the cost per RK4 step of an N-link pendulum chain. The `apps` suite writes `apps-{znver4,x86_64_v3}.csv`. Tables use the AVX-512 build unless noted. Accuracy is in n·eps (Frobenius norms for the eigensolvers). The M6 `linalg-*.csv` files predate this change, so their `eigh_generalized` rows are Jacobi-based.
+
+## Eigensolver: `eigh` vs Jacobi vs NumPy (`apps-*.csv`, `linalg-*.csv`, `linalg-numpy-t{1,8}.csv`)
+
+Milliseconds. Jacobi numbers are from M6 (`linalg-znver4.csv`). NumPy is LAPACK `syevd` (tridiagonal reduction plus divide and conquer), scipy-openblas 0.3.34, measured in M6.
+
+| n | eigh 1t | Jacobi 1t | NumPy 1t | eigh 8t | Jacobi 8t | NumPy 8t | eigh error |
+|---|---|---|---|---|---|---|---|
+| 64 | 0.24 | 1.5 | 0.23 | 0.26 | 1.4 | 0.54 | 1.09 |
+| 256 | 9.3 | 99.5 | 5.3 | 6.0 | 31.3 | 8.3 | 1.06 |
+| 512 | 56.8 | 956 | 33.7 | 27.8 | 184 | 41.4 | 1.02 |
+| 1024 | 372 | 14934 | 186 | 131 | 2570 | 158 | 0.99 |
+| 2000 | 7160 | - | 1032 | 1447 | 61003 | 479 | 0.95 |
+
+- `eigh` is 6-42× faster than Jacobi and about 60× more accurate at n = 2000 (0.95 vs 62 n·eps). Its error stays at about 1 n·eps across sizes, whereas Jacobi's grows with n.
+- Against NumPy: faster on 8 threads up to n = 1024 (131 vs 158 ms at 1024), 3.0× slower at n = 2000. At 1 thread it is 1.0-2× slower up to n = 1024 and 6.9× slower at 2000. The remaining gap is the QL phase: every QL sweep streams the active part of Zᵀ (32 MB at n = 2000) through memory, about 16n³ bytes in total, whereas divide and conquer does that work in GEMMs.
+- The AVX2 build is within 15% at 1 thread (faster at n = 2000) and 1.2-1.6× slower at 8 threads for n ≥ 1024 (195 vs 131 ms at 1024, 2335 vs 1447 ms at 2000).
+- `eighGeneralized` costs 1.0-1.5× `eigh` (8 threads, n = 2000: 2115 vs 1447 ms).
+
+## Oscillator-chain normal modes (`chain_modes` rows)
+
+A fixed-fixed chain of N equal masses (m = 1.3, k = 2.1) has K = k·tridiag(-1, 2, -1) and M = m·I. `normalModes` solves K x = ω² M x through `eighGeneralized`. The tests check that `linearize` on the chain's Lagrangian reproduces exactly these matrices, so the benchmark assembles them directly: an AD Hessian is n(n+1) Lagrangian evaluations at O(n) each.
+
+| N | 1 thread (ms) | 8 threads (ms) | max \|ω - ω_k\| / (N·eps·ω_max) | max (1 - \|⟨v_k, u_k⟩\|) |
+|---|---|---|---|---|
+| 16 | 0.013 | 0.012 | 0.25 | 7.8e-16 |
+| 64 | 0.24 | 0.22 | 0.11 | 3.0e-15 |
+| 256 | 8.5 | 4.8 | 0.21 | 8.1e-15 |
+| 1024 | 366 | 127 | 0.10 | 4.6e-14 |
+| 2000 | 5198 | 1389 | 0.18 | 4.3e-14 |
+
+ω_k = 2√(k/m)·sin(kπ/(2(N+1))), and u_k is the normalised analytic mode sin(jkπ/(N+1)). Every frequency is within 0.25·N·eps·ω_max of the formula. Every mode matches its analytic shape to 5e-14, even at the top of the spectrum, where neighbouring frequencies are only about 1e-6·ω_max apart at N = 2000. The N = 2000 solve takes 1.4 s on 8 threads, against 61 s with M6 Jacobi.
+
+## Point-cloud inertia (`inertia_*` rows)
+
+N uniform points of unit total mass: a cube of side 1 (I = 1/6), a sphere of radius 1 (I = 2/5), and a cylinder of radius 1 and height 2 (I = 7/12, 7/12, 1/2). Error = max |I - I_analytic| / I_max over all nine entries. All three bodies use the same kernel, so the times are for the cube.
+
+| N | cube | sphere | cylinder | 1 thread | 8 threads | 8 threads GB/s |
+|---|---|---|---|---|---|---|
+| 10³ | 3.6e-2 | 4.5e-2 | 1.2e-2 | 3 µs | 3 µs | 10 |
+| 10⁴ | 5.6e-3 | 1.0e-2 | 7.6e-3 | 21 µs | 11 µs | 29 |
+| 10⁵ | 2.7e-3 | 4.6e-3 | 4.1e-3 | 0.20 ms | 0.026 ms | 121 |
+| 10⁶ | 6.0e-4 | 9.0e-4 | 1.2e-3 | 2.0 ms | 0.38 ms | 85 |
+| 10⁷ | 2.1e-4 | 1.9e-4 | 1.3e-4 | 21.9 ms | 6.8 ms | 47 |
+
+Errors are from the 1-thread run, a different seeded sample from the 8-thread run; both show the same trend. The error falls as about 1/√N (about 10× per 100× points), which is Monte Carlo sampling error. The kernel's own error is far smaller: the tests match `inertiaReference` within 1e-12, and a midpoint-lattice cube matches its exact lattice sum within 1e-12. GB/s counts the 32 bytes per point (3 coordinates plus a mass) read once. At 10⁵ points the 3.2 MB input fits in L3, which explains the 121 GB/s. At 10⁷ the 320 MB pass is memory-bound at 47 GB/s on 8 threads (3.2× over 1 thread).
+
+## N-link pendulum chain, cost per RK4 step (`pendulum_step`, `pendulum_mass_solve` rows)
+
+One `rk4Step` makes 4 `accelerations` calls. Each call does about n²/2 nested-dual Lagrangian evaluations of O(n) cost, plus one n×n Cholesky solve.
+
+| N | 1 thread | 8 threads | Speedup | Mass solve share (1 thread) |
+|---|---|---|---|---|
+| 2 | 1.5 µs | 1.7 µs | 0.9× | 57% |
+| 4 | 5.1 µs | 3.1 µs | 1.6× | 21% |
+| 8 | 18 µs | 9.6 µs | 1.9× | 10% |
+| 16 | 120 µs | 39 µs | 3.1× | 5.3% |
+| 32 | 0.75 ms | 0.18 ms | 4.2× | 3.2% |
+| 64 | 6.9 ms | 1.13 ms | 6.1× | 1.3% |
+| 128 | 38.9 ms | 8.0 ms | 4.8× | 0.9% |
+| 256 | 365 ms | 63.8 ms | 5.7× | 0.5% |
+
+The log-log slope from N = 32 to 256 is 2.97 at 1 thread and 2.82 at 8 threads, as expected: n² evaluations at O(n) each. The linear algebra (4 Cholesky solves, `pendulum_mass_solve` × 4) is 57% of a step at N = 2, but falls below 2% from N = 64, so the AD evaluations set the cost for long chains. On 8 threads, the 2-link step is slower than on 1 thread (0.87×), because the fork-join costs about as much as the work. The A3 ablation had the parallel `accelerations` level at N = 2 (1.06×), so no cutoff was added. With 8 threads, a 256-link step takes 64 ms. The AVX2 build is within noise (1 thread, N = 256: 347 ms).
+
+## Ablations (`ablations7-*-run{1,2}.csv`)
+
+Same rule as M6: keep the faster worst case over 2 runs × 2 builds, compared by the geometric mean of worst-case/best ratios. Accuracy-sensitive rows record the error, and an option more than 10× less accurate loses unless it is over 20% faster. Every variant passed the tests first.
+
+| # | Decision | Options | Worst-case geomean (examples), error | Kept |
+|---|---|---|---|---|
+| E1 | Eigensolver | tridiagonal + QL / Jacobi | 1.000 vs 0.094 (n = 2000 at 8 threads: 2.7 vs 51 s). Error 0.96-1.15 vs 5.1-62 n·eps | tridiagonal + QL |
+| E2 | Reduction's Level-2 kernels | parallel over rows / serial | 1.000 vs 0.522 (n = 2000 at 8 threads: 2.7 vs 6.1 s) | parallel |
+| E3 | QL rotation application | per rotation with `rotateRows` / per sweep across column strips of Zᵀ, parallel over strips | strips 0.853 vs rows 0.785 overall, but rows wins every 1-thread case (n = 1024: 524 vs 1071 ms) and strips every 8-thread case (n = 2000: 2.7 vs 5.7 s) | rows on a 1-thread pool, strips otherwise (both paths measured) |
+| E4 | Blocked reduction (triggered: the reduction plus forming Q took 41% of `eigh` at n = 2000 on 8 threads, 54% on 1) | unblocked / blocked tridiagonalization (panel plus two `matmulSub` updates) / blocked Q (reflector blocks through GEMM) / both, block 16-128 | Round eig2: both-32 0.970, both-64 0.934, both-128 0.920, Q only 0.877, unblocked 0.856, reduction only 0.851. Round eig3 (32 at the sweep edge): both-64 0.899, both-16 0.879, both-32 0.853. Within noise: IQRs reached 2× in eig3 | both, block 64 (within noise) |
+| A1 | AD seeding in `accelerations` | 2n² evaluations / symmetric M plus a directional mixed term (about n²/2) | 1.000 vs 0.379 (N = 128: 13.3 vs 51.8 ms). Error vs the old path ≤ 3.8 n·eps | symmetric |
+| A2 | Mass solve | LU / Cholesky | Cholesky 0.991 vs LU 0.888 (with the old seeding, Cholesky 0.377 vs LU 0.337) | Cholesky (singular M is now `NotPositiveDefinite`) |
+| A3 | Rows in parallel | pool split, cyclic rows / serial | 3.1× geomean speedup on 8 threads, faster at every N (N = 2: 0.45 vs 0.47 µs; N = 256: 16.8 vs 96.9 ms) | parallel, no cutoff |
+| I1 | S = Xᵀ·diag(m)·X | fused SIMD pass of the 6 unique products / rows scaled into a temporary, then packed GEMM with k = N | 1.000 vs 0.132 (two-pass forms, 10⁷ points at 8 threads: 13.7 vs 236 ms) | fused |
+| I2 | Centering | two-pass / one-pass raw moments plus parallel-axis shift / one pass about the first point (added) | one-pass 0.996, shifted 0.954, two-pass 0.529. On a cloud offset 2000 from the origin, plain one-pass errs by up to 32,254 n·eps (shifted 0.009, two-pass 0.003) | shifted one-pass: plain one-pass is more than 10× less accurate and only 4% faster |
+
+Not ablated: the 30-iteration QL cap, the Wilkinson shift, the 64 fixed inertia chunks (chosen for pool-size-independent bitwise results) and the 4·W strip width. Also not ablated, because they cannot be timed: the API (`eigh` takes a GEMM workspace, `accelerations` and `rk4Step` take a pool, `inertia` needs no allocator) and the new errors (`Unstable`, `NonPositiveMass`).
+
+Deviations from the plan:
+- E3 became a cutoff on the pool size rather than a single winner, as with T1 in M6.
+- E4 was triggered and ran as two rounds. The second round was much noisier than the first (the same configuration ranged 1.6-3.4 s at n = 2000), so the block size is a within-noise call. 64 sits mid-sweep and matches the Cholesky and trsm blocks.
+- I2 gained a third option, the first-point shift, after plain one-pass showed cancellation that grows with the square of the cloud's offset.
+- A3 compares the parallel path on 8 threads with the serial path on 1 thread. A serial path ignores the pool, so its 8-thread time equals its 1-thread time.
+- NumPy `eigh` was not rerun. The M6 `linalg-numpy-t{1,8}.csv` already cover n = 64-2000 with the same NumPy and BLAS.

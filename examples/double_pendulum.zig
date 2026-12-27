@@ -22,6 +22,8 @@ const DoublePendulum = struct {
 
 pub fn main(init: std.process.Init) !void {
     const allocator = init.gpa;
+    const pool = try tensr.Pool.init(allocator, init.io, 1);
+    defer pool.deinit(allocator);
     const system = DoublePendulum{ .m1 = 1, .m2 = 1, .l1 = 1, .l2 = 1, .g = 9.81 };
     const duration = 20.0;
 
@@ -34,7 +36,7 @@ pub fn main(init: std.process.Init) !void {
         const e0 = try mechanics.energy(allocator, system, &q, &qd);
         var worst: f64 = 0;
         for (0..steps) |_| {
-            try mechanics.rk4Step(allocator, system, &q, &qd, dt);
+            try mechanics.rk4Step(allocator, pool, system, &q, &qd, dt);
             const e = try mechanics.energy(allocator, system, &q, &qd);
             worst = @max(worst, @abs(e - e0) / @abs(e0));
         }
